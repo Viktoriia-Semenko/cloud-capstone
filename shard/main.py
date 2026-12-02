@@ -1,26 +1,44 @@
 import os
-import httpx
-from typing import Any
 from contextlib import asynccontextmanager
+from functools import lru_cache
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, status, Depends
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
+
+from shard.storage import RecordExists, RecordMissing, SQLiteStore
 
 
 SHARD_ID = os.getenv("SHARD_ID", "shard-1")
 REPLICA_ID = os.getenv("REPLICA_ID", f"{SHARD_ID}-leader")
 REPLICA_ROLE = os.getenv("REPLICA_ROLE", "leader")
+
 if REPLICA_ROLE not in {"leader", "follower"}:
     raise ValueError("REPLICA_ROLE must be leader or follower")
 
 
+@lru_cache(maxsize=1)
+def store_for_path(path: str) -> SQLiteStore:
+    return SQLiteStore(path)
+
+
+def get_store() -> SQLiteStore:
+    return store_for_path(os.getenv("SHARD_DB_PATH", f"data/{REPLICA_ID}.sqlite3"))
+
+
 def require_leader():
     if REPLICA_ROLE != "leader":
-        raise HTTPException(status_code=403, detail="Followers do not accept client writes")
+        raise HTTPException(
+            status_code=403,
+            detail="Followers do not accept client writes",
+        )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    get_store()
+
     coordinator_url = os.getenv(
         "COORDINATOR_URL",
         "http://127.0.0.1:8000",
@@ -38,6 +56,7 @@ async def lifespan(app: FastAPI):
                 "url": shard_url,
             },
         )
+
         response.raise_for_status()
 
     print(f"Registered {REPLICA_ID} ({REPLICA_ROLE}) for {SHARD_ID} with Coordinator")
@@ -53,9 +72,6 @@ app = FastAPI(
 )
 
 
-records: dict[str, dict[str, dict[str, Any]]] = {}
-
-
 class RecordCreate(BaseModel):
     key: str = Field(min_length=1)
     value: dict[str, Any]
@@ -65,6 +81,7 @@ class RecordCreate(BaseModel):
     def validate_key(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("Key must not be blank")
+
         return value
 
 
@@ -83,69 +100,51 @@ def health():
     }
 
 
+def write_mutation(table: str, key: str, operation: str, value=None):
+    try:
+        return get_store().mutate(table, key, operation, value)
+    except RecordExists:
+        raise HTTPException(status_code=409, detail="Record already exists") from None
+    except RecordMissing:
+        raise HTTPException(status_code=404, detail="Record not found") from None
+
+
 @app.post(
     "/internal/tables/{table}/records",
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_leader)],
 )
 def create_record(table: str, record: RecordCreate):
-    table_records = records.setdefault(table, {})
+    event = write_mutation(table, record.key, "CREATE", record.value)
 
-    if record.key in table_records:
-        raise HTTPException(
-            status_code=409,
-            detail="Record already exists",
-        )
-
-    table_records[record.key] = record.value
-
-    return {
-        "key": record.key,
-        "value": record.value,
-    }
+    return {"key": event["key"], "value": event["value"]}
 
 
 @app.get("/internal/tables/{table}/records/{key}")
 def read_record(table: str, key: str):
-    table_records = records.get(table, {})
+    state = get_store().read_state(table, key)
 
-    if key not in table_records:
-        raise HTTPException(
-            status_code=404,
-            detail="Record not found",
-        )
+    if state["deleted"]:
+        raise HTTPException(status_code=404, detail="Record not found")
 
-    return {
-        "key": key,
-        "value": table_records[key],
-    }
+    return {"key": key, "value": state["value"]}
 
 
 @app.get("/internal/tables/{table}/records/{key}/exists")
 def record_exists(table: str, key: str):
-    table_records = records.get(table, {})
+    return {"exists": not get_store().read_state(table, key)["deleted"]}
 
-    return {
-        "exists": key in table_records,
-    }
+
+@app.get("/internal/tables/{table}/records/{key}/state")
+def record_state(table: str, key: str):
+    return get_store().read_state(table, key)
 
 
 @app.put("/internal/tables/{table}/records/{key}", dependencies=[Depends(require_leader)])
 def update_record(table: str, key: str, update: ValueUpdate):
-    table_records = records.get(table, {})
+    event = write_mutation(table, key, "UPDATE", update.value)
 
-    if key not in table_records:
-        raise HTTPException(
-            status_code=404,
-            detail="Record not found",
-        )
-
-    table_records[key] = update.value
-
-    return {
-        "key": key,
-        "value": table_records[key],
-    }
+    return {"key": key, "value": event["value"]}
 
 
 @app.delete(
@@ -154,12 +153,12 @@ def update_record(table: str, key: str, update: ValueUpdate):
     dependencies=[Depends(require_leader)],
 )
 def delete_record(table: str, key: str):
-    table_records = records.get(table, {})
+    write_mutation(table, key, "DELETE")
 
-    if key not in table_records:
-        raise HTTPException(
-            status_code=404,
-            detail="Record not found",
-        )
 
-    del table_records[key]
+@app.get("/internal/replication/log", dependencies=[Depends(require_leader)])
+def replication_log(
+    after: int = Query(0, ge=0, le=2**63 - 1),
+    limit: int = Query(100, ge=1, le=1000),
+):
+    return get_store().read_events(after, limit)

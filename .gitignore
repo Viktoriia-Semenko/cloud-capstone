@@ -5,3 +5,4 @@ __pycache__/
 /benchmark/ycsb-binding/target/
 /benchmark/results/*_smoke/
 /benchmark/results
+/data/

@@ -38,13 +38,16 @@ services:
       - --port
       - "8001"
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-leader
       REPLICA_ROLE: leader
       SHARD_URL: http://shard-1:8001
       COORDINATOR_URL: http://coordinator:8000
     ports:
-      - "18001:8001"
+      - "127.0.0.1:18001:8001"
+    volumes:
+      - shard-1-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
@@ -61,13 +64,16 @@ services:
       - --port
       - "8002"
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-leader
       REPLICA_ROLE: leader
       SHARD_URL: http://shard-2:8002
       COORDINATOR_URL: http://coordinator:8000
     ports:
-      - "18002:8002"
+      - "127.0.0.1:18002:8002"
+    volumes:
+      - shard-2-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
@@ -76,11 +82,14 @@ services:
     image: cloud-capstone:m3
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-1
       REPLICA_ROLE: follower
       SHARD_URL: http://shard-1-follower-1:8001
       COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-1-follower-1-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
@@ -89,11 +98,14 @@ services:
     image: cloud-capstone:m3
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-2
       REPLICA_ROLE: follower
       SHARD_URL: http://shard-1-follower-2:8001
       COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-1-follower-2-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
@@ -102,11 +114,14 @@ services:
     image: cloud-capstone:m3
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-1
       REPLICA_ROLE: follower
       SHARD_URL: http://shard-2-follower-1:8002
       COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-2-follower-1-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
@@ -115,11 +130,22 @@ services:
     image: cloud-capstone:m3
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
+      SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-2
       REPLICA_ROLE: follower
       SHARD_URL: http://shard-2-follower-2:8002
       COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-2-follower-2-data:/data
     depends_on:
       coordinator:
         condition: service_healthy
+
+volumes:
+  shard-1-data:
+  shard-2-data:
+  shard-1-follower-1-data:
+  shard-1-follower-2-data:
+  shard-2-follower-1-data:
+  shard-2-follower-2-data:

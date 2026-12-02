@@ -697,3 +697,24 @@ curl -fsS http://localhost:8080/replica-sets | python -m json.tool
 ```
 
 Expect two logical shards, six registered replicas and 200 virtual hash positions. `/ready` checks initial registration, not ongoing liveness. All processes are on one host at this stage. AWS deployment is deferred until the remaining replication and persistence tasks are implemented.
+
+## Task 2 — Durable leader storage and event log
+
+Every storage process now opens its own SQLite database (`SHARD_DB_PATH`), with a separate named Docker volume per replica in both Compose configurations. Leader mutations update the materialised record and append an event in one transaction (`BEGIN IMMEDIATE`, WAL, `synchronous=FULL`). A successful client write means the leader's local transaction committed (W=1 at this stage). Public REST responses remain unchanged. A deletion retains a versioned tombstone, and recreating the same key continues its version counter.
+
+The leader provides `GET /internal/replication/log?after=0&limit=100`, returning `events` and `next_offset`. The `after` value is an exclusive sequence cursor; `limit` is 1–1000. Each event contains `sequence`, `table`, `key`, `operation`, `value`, `version` and `deleted`. Reading a page is non-destructive, so multiple followers can independently consume the same log. `GET /internal/tables/{table}/records/{key}/state` returns `key`, `value`, `version` and `deleted`; version 0 represents a key never written. These internal interfaces are not part of the public Coordinator API. Local leader ports 18001 and 18002 are bound to loopback for demonstration only.
+
+Verification (from the repository root with Docker Compose and Python dependencies installed):
+
+```bash
+python -m pytest -q
+docker compose up --build -d
+DEMO_TABLE="m3_task2_$(date +%s)"
+python scripts/verify_m3_task2.py before --table "$DEMO_TABLE"
+docker compose restart shard-1 shard-2
+python scripts/verify_m3_task2.py after --table "$DEMO_TABLE"
+```
+
+The script deliberately keeps the Coordinator running: its table catalogue is still in memory. It tests each leader directly on a disposable table to validate both logs independently, then verifies the public API separately. It checks version continuity after deletion/recreation, pagination, rejected mutations, durable state and log after restart. Run both phases with the same unique table name; use a fresh name to repeat the demo. Named volumes survive container removal unless explicitly removed (`docker compose down -v` deletes them). Do not use `-v` when testing durability.
+
+Task 2 does not yet apply log entries on followers, persist their offsets, implement quorum reads/W>1 or repair stale records. Those are Tasks 3–4. A local SQLite commit is not protection against loss of the EC2 instance or volume; the cloud deployment and its storage lifecycle remain to be addressed. The M2 limitations above describe the historical baseline, not the current leader storage implementation.
