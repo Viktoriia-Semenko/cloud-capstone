@@ -100,6 +100,12 @@ for WORKLOAD in a b; do
             exit 1
         }
 
+    if ! python3 "$ROOT/benchmark/summarise-m3.py" \
+        --validate-load "$OUT/${WORKLOAD}-load.txt" "$RECORDS"; then
+        echo "Load validation failed. Benchmark stopped. Results: $OUT" >&2
+        exit 1
+    fi
+
     echo "Running Workload $UPPER..."
 
     java -cp "$CP" site.ycsb.Client \
@@ -115,6 +121,12 @@ for WORKLOAD in a b; do
             tail -n 30 "$OUT/${WORKLOAD}-run.txt"
             exit 1
         }
+
+    if ! python3 "$ROOT/benchmark/summarise-m3.py" \
+        --validate-workload "$OUT" "$WORKLOAD" "$RECORDS" "$OPERATIONS"; then
+        echo "Run validation failed. Benchmark stopped. Results: $OUT" >&2
+        exit 1
+    fi
 
     echo "Workload $UPPER completed."
 

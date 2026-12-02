@@ -91,8 +91,22 @@ def delta(value, baseline):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--validate", nargs=3, metavar=("FOLDER", "RECORDS", "OPERATIONS"))
+    parser.add_argument("--validate-load", nargs=2, metavar=("FILE", "RECORDS"))
+    parser.add_argument("--validate-workload", nargs=4, metavar=("FOLDER", "NAME", "RECORDS", "OPERATIONS"))
     parser.add_argument("--runs", nargs=3, type=Path, metavar=("W1R3", "W2R2", "W3R1"))
     args = parser.parse_args()
+
+    if args.validate_load:
+        filename, records = args.validate_load
+        validate_operations(parse(Path(filename)), ("INSERT",), int(records))
+        print(f"PASS: all {records} records loaded")
+        return
+
+    if args.validate_workload:
+        folder, name, records, operations = args.validate_workload
+        workload(Path(folder), name, int(records), int(operations))
+        print(f"PASS: Workload {name.upper()} completed without failures")
+        return
 
     if args.validate:
         folder, records, operations = args.validate
@@ -101,7 +115,7 @@ def main():
         return
 
     if not args.runs:
-        parser.error("Provide --validate or --runs")
+        parser.error("Provide --validate-load, --validate-workload, --validate or --runs")
 
     modes = [(1, 3), (2, 2), (3, 1)]
     results = []

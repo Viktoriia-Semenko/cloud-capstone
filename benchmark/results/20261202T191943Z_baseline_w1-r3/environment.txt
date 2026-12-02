@@ -1,0 +1,11 @@
+UTC timestamp: 20261202T191943Z
+Coordinator: http://35.153.198.28:8080
+Mode: baseline
+Records per workload: 1000
+Operations per workload: 1000
+Threads: 1
+Target rate: unlimited
+YCSB version: 0.17.0
+openjdk version "23.0.1" 2024-10-15
+OpenJDK Runtime Environment (build 23.0.1+11-39)
+OpenJDK 64-Bit Server VM (build 23.0.1+11-39, mixed mode, sharing)

@@ -1,0 +1,33 @@
+Command line: -load -db edu.kse.capstone.ycsb.CoordinatorDB -P /Users/vikasemenko/Downloads/cloud-capstone/benchmark/ycsb-binding/workloads/workload-a.properties -p coordinator.url=http://18.207.184.26:8080 -p table=ycsb_a_1796241479_75017 -p recordcount=1000 -p operationcount=1000 -threads 1
+YCSB Client 0.17.0
+
+Loading workload...
+Starting test.
+DBWrapper: report latency for each error is false and specific error codes to track for latency are: []
+[OVERALL], RunTime(ms), 321678
+[OVERALL], Throughput(ops/sec), 3.1086987608726737
+[TOTAL_GCS_G1_Young_Generation], Count, 2
+[TOTAL_GC_TIME_G1_Young_Generation], Time(ms), 9
+[TOTAL_GC_TIME_%_G1_Young_Generation], Time(%), 0.0027978288847854064
+[TOTAL_GCS_G1_Concurrent_GC], Count, 0
+[TOTAL_GC_TIME_G1_Concurrent_GC], Time(ms), 0
+[TOTAL_GC_TIME_%_G1_Concurrent_GC], Time(%), 0.0
+[TOTAL_GCS_G1_Old_Generation], Count, 0
+[TOTAL_GC_TIME_G1_Old_Generation], Time(ms), 0
+[TOTAL_GC_TIME_%_G1_Old_Generation], Time(%), 0.0
+[TOTAL_GCs], Count, 2
+[TOTAL_GC_TIME], Time(ms), 9
+[TOTAL_GC_TIME_%], Time(%), 0.0027978288847854064
+[CLEANUP], Operations, 1
+[CLEANUP], AverageLatency(us), 18.0
+[CLEANUP], MinLatency(us), 18
+[CLEANUP], MaxLatency(us), 18
+[CLEANUP], 95thPercentileLatency(us), 18
+[CLEANUP], 99thPercentileLatency(us), 18
+[INSERT], Operations, 1000
+[INSERT], AverageLatency(us), 321415.68
+[INSERT], MinLatency(us), 152064
+[INSERT], MaxLatency(us), 638975
+[INSERT], 95thPercentileLatency(us), 511743
+[INSERT], 99thPercentileLatency(us), 529919
+[INSERT], Return=OK, 1000
