@@ -14,9 +14,10 @@ app = FastAPI(
 
 tables = {}
 records = {}
-shards: dict[str, str] = {}  # logical shard -> leader URL
+shards: dict[str, str] = {}
 replica_sets: dict[str, dict[str, dict[str, str]]] = {}
 hash_ring = ConsistentHashRing(virtual_nodes=100)
+read_positions: dict[str, int] = {}
 
 
 class TableDefinition(BaseModel):
@@ -173,8 +174,44 @@ async def create_record(table: str, record: RecordCreate):
     }
 
 
+async def balanced_read(shard_id: str, path: str):
+    members = sorted(
+        replica_sets.get(shard_id, {}).values(),
+        key=lambda replica: replica["replica_id"],
+    )
+
+    if not members:
+        raise HTTPException(status_code=503, detail="No registered replicas")
+
+    position = read_positions.get(shard_id, 0)
+    start = position % len(members)
+    next_position = position + 1
+    read_positions[shard_id] = next_position
+    candidates = members[start:] + members[:start]
+
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        for skipped, replica in enumerate(candidates):
+            try:
+                result = await client.get(replica["url"] + path)
+            except httpx.RequestError:
+                continue
+
+            if result.status_code in {200, 404}:
+                if read_positions.get(shard_id) == next_position:
+                    read_positions[shard_id] = next_position + skipped
+
+                return result, replica["replica_id"]
+
+    raise HTTPException(status_code=503, detail="No available replicas")
+
+
 @app.get("/tables/{table}/records/{key}")
-async def read_record(table: str, key: str):
+async def read_record(
+    table: str,
+    key: str,
+    response: Response,
+    consistency: Literal["leader", "eventual"] = "leader",
+):
     require_topology()
     if table not in tables:
         raise HTTPException(
@@ -184,6 +221,25 @@ async def read_record(table: str, key: str):
 
     if shards:
         shard_id = hash_ring.get_shard(table, key)
+        if consistency == "eventual":
+            result, replica_id = await balanced_read(
+                shard_id,
+                f"/internal/tables/{table}/records/{key}",
+            )
+
+            headers = {"X-Replica-Id": replica_id}
+
+            if result.status_code == 404:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Record not found",
+                    headers=headers,
+                )
+
+            response.headers.update(headers)
+
+            return result.json()
+
         shard_url = shards[shard_id]
 
         try:
@@ -224,7 +280,12 @@ async def read_record(table: str, key: str):
 
 
 @app.get("/tables/{table}/records/{key}/exists")
-async def record_exists(table: str, key: str):
+async def record_exists(
+    table: str,
+    key: str,
+    response: Response,
+    consistency: Literal["leader", "eventual"] = "leader",
+):
     require_topology()
     if table not in tables:
         raise HTTPException(
@@ -234,6 +295,25 @@ async def record_exists(table: str, key: str):
 
     if shards:
         shard_id = hash_ring.get_shard(table, key)
+        if consistency == "eventual":
+            result, replica_id = await balanced_read(
+                shard_id,
+                f"/internal/tables/{table}/records/{key}/exists",
+            )
+
+            headers = {"X-Replica-Id": replica_id}
+
+            if result.status_code == 404:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Record not found",
+                    headers=headers,
+                )
+
+            response.headers.update(headers)
+
+            return result.json()
+
         shard_url = shards[shard_id]
 
         try:

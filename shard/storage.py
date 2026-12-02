@@ -40,6 +40,12 @@ class SQLiteStore:
                     version INTEGER NOT NULL CHECK(version > 0),
                     UNIQUE(table_name, record_key, version)
                 );
+                CREATE TABLE IF NOT EXISTS replication_progress (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    last_offset INTEGER NOT NULL CHECK(last_offset >= 0)
+                );
+                INSERT OR IGNORE INTO replication_progress(id, last_offset)
+                VALUES (1, 0);
             """
             )
 
@@ -180,3 +186,105 @@ class SQLiteStore:
             "events": events,
             "next_offset": events[-1]["sequence"] if events else after,
         }
+
+    def latest_sequence(self) -> int:
+        with closing(self._connect()) as db:
+            return db.execute(
+                "SELECT COALESCE(MAX(sequence), 0) FROM events"
+            ).fetchone()[0]
+
+    def replication_offset(self) -> int:
+        with closing(self._connect()) as db:
+            row = db.execute(
+                "SELECT last_offset FROM replication_progress WHERE id=1"
+            ).fetchone()
+
+        return row["last_offset"]
+
+    def apply_events(self, events: list[dict[str, Any]]) -> int:
+        with self._transaction() as db:
+            offset = db.execute(
+                "SELECT last_offset FROM replication_progress WHERE id=1"
+            ).fetchone()["last_offset"]
+
+            for event in events:
+                sequence = event["sequence"]
+
+                if type(sequence) is not int or sequence < 1:
+                    raise ValueError("Invalid event sequence")
+
+                if sequence <= offset:
+                    continue
+
+                if sequence != offset + 1:
+                    raise ValueError("Replication log contains a gap")
+
+                self._apply_event(db, event)
+                offset = sequence
+
+            db.execute(
+                "UPDATE replication_progress SET last_offset=? WHERE id=1",
+                (offset,),
+            )
+
+        return offset
+
+    def _apply_event(self, db, event: dict[str, Any]) -> None:
+        table = event["table"]
+        key = event["key"]
+        version = event["version"]
+        operation = event["operation"]
+        deleted = event["deleted"]
+        value = event["value"]
+
+        if not isinstance(table, str) or not isinstance(key, str):
+            raise ValueError("Invalid table or key")
+
+        if type(version) is not int or version < 1:
+            raise ValueError("Invalid record version")
+
+        if operation not in {"CREATE", "UPDATE", "DELETE"}:
+            raise ValueError("Invalid replication operation")
+
+        if type(deleted) is not bool or deleted != (operation == "DELETE"):
+            raise ValueError("Invalid deletion marker")
+
+        if (deleted and value is not None) or (
+            not deleted and not isinstance(value, dict)
+        ):
+            raise ValueError("Invalid replicated value")
+
+        row = db.execute(
+            "SELECT * FROM records WHERE table_name=? AND record_key=?",
+            (table, key),
+        ).fetchone()
+
+        state = self._state(row, key)
+
+        if version < state["version"]:
+            return
+
+        if version == state["version"]:
+            if state["value"] != value or state["deleted"] != deleted:
+                raise ValueError("Conflicting state for the same version")
+
+            return
+
+        if version != state["version"] + 1:
+            raise ValueError("Record version contains a gap")
+
+        payload = (
+            None if deleted else json.dumps(value, ensure_ascii=False, allow_nan=False)
+        )
+
+        db.execute(
+            """
+            INSERT INTO records(table_name, record_key, value_json, version, deleted)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(table_name, record_key) DO UPDATE SET
+                value_json=excluded.value_json,
+                version=excluded.version,
+                deleted=excluded.deleted
+            """,
+            (table, key, payload, version, int(deleted)),
+        )

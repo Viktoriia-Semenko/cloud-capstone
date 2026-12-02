@@ -1,5 +1,6 @@
+import asyncio
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from typing import Any
 
@@ -7,6 +8,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
+from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
 
 
@@ -61,7 +63,27 @@ async def lifespan(app: FastAPI):
 
     print(f"Registered {REPLICA_ID} ({REPLICA_ROLE}) for {SHARD_ID} with Coordinator")
 
-    yield
+    replication = None
+    worker = None
+
+    if REPLICA_ROLE == "follower":
+        replication = FollowerReplication(
+            get_store(),
+            os.environ["LEADER_URL"],
+            poll_interval=float(os.getenv("REPLICATION_POLL_INTERVAL", "0.25")),
+        )
+        worker = asyncio.create_task(replication.run())
+
+    app.state.replication = replication
+
+    try:
+        yield
+    finally:
+        if worker is not None:
+            worker.cancel()
+
+            with suppress(asyncio.CancelledError):
+                await worker
 
 
 app = FastAPI(
@@ -137,6 +159,7 @@ def record_exists(table: str, key: str):
 
 @app.get("/internal/tables/{table}/records/{key}/state")
 def record_state(table: str, key: str):
+    """Internal version-aware read; tombstones are visible here, not in public CRUD."""
     return get_store().read_state(table, key)
 
 
@@ -161,4 +184,27 @@ def replication_log(
     after: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=1000),
 ):
+    """Read-only, paginated fan-out source; each follower supplies its own offset."""
     return get_store().read_events(after, limit)
+
+
+@app.get("/internal/replication/status")
+def replication_status():
+    replication = getattr(app.state, "replication", None)
+
+    if REPLICA_ROLE == "leader":
+        offset = get_store().latest_sequence()
+
+        return {
+            "replica_id": REPLICA_ID,
+            "role": REPLICA_ROLE,
+            "last_offset": offset,
+        }
+
+    return {
+        "replica_id": REPLICA_ID,
+        "role": REPLICA_ROLE,
+        "last_offset": get_store().replication_offset(),
+        "startup_offset": replication.startup_offset if replication else None,
+        "last_error": replication.last_error if replication else None,
+    }

@@ -1,4 +1,4 @@
-name: Milestone 2 CI
+name: Milestone 3 CI
 
 on:
   push:
@@ -9,8 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  test:
+  python-tests:
+    name: Python tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -29,6 +31,101 @@ jobs:
       - name: Run Python tests
         run: python -m pytest -q
 
+  leader-durability:
+    name: Leader durability
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Start Docker services
+        run: docker compose up --build -d
+
+      - name: Check replica-set readiness
+        run: |
+          for i in {1..20}; do
+            if curl -fsS --max-time 3 http://localhost:8080/ready; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Verify durable leader log across restart
+        run: |
+          DEMO_TABLE="m3_task2_$(date +%s)"
+          python scripts/verify_m3_task2.py before --table "$DEMO_TABLE"
+          docker compose restart shard-1 shard-2
+          python scripts/verify_m3_task2.py after --table "$DEMO_TABLE"
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Stop Docker services
+        if: always()
+        run: docker compose down
+
+  follower-replication:
+    name: Follower replication and recovery
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start Docker services
+        run: docker compose up --build -d
+
+      - name: Check replica-set readiness
+        run: |
+          for i in {1..20}; do
+            if curl -fsS --max-time 3 http://localhost:8080/ready; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Verify follower replication and incremental recovery
+        run: |
+          DEMO_TABLE="m3_task3_$(date +%s)"
+          docker compose exec -T coordinator python - before --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+          docker compose stop shard-1-follower-1
+          docker compose exec -T coordinator python - outage --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+          docker compose start shard-1-follower-1
+          docker compose exec -T coordinator python - after --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Stop Docker services
+        if: always()
+        run: docker compose down
+
+  java-integration:
+    name: Java / YCSB integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
@@ -43,19 +140,12 @@ jobs:
       - name: Check replica-set readiness
         run: |
           for i in {1..20}; do
-            if curl -fsS http://localhost:8080/ready; then
+            if curl -fsS --max-time 3 http://localhost:8080/ready; then
               exit 0
             fi
             sleep 3
           done
           exit 1
-
-      - name: Verify durable leader log across restart
-        run: |
-          DEMO_TABLE="m3_task2_$(date +%s)"
-          python scripts/verify_m3_task2.py before --table "$DEMO_TABLE"
-          docker compose restart shard-1 shard-2
-          python scripts/verify_m3_task2.py after --table "$DEMO_TABLE"
 
       - name: Run Java integration tests
         env:

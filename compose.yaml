@@ -86,6 +86,8 @@ services:
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-1
       REPLICA_ROLE: follower
+      LEADER_URL: http://shard-1:8001
+      REPLICATION_POLL_INTERVAL: "0.25"
       SHARD_URL: http://shard-1-follower-1:8001
       COORDINATOR_URL: http://coordinator:8000
     volumes:
@@ -102,6 +104,8 @@ services:
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-2
       REPLICA_ROLE: follower
+      LEADER_URL: http://shard-1:8001
+      REPLICATION_POLL_INTERVAL: "0.25"
       SHARD_URL: http://shard-1-follower-2:8001
       COORDINATOR_URL: http://coordinator:8000
     volumes:
@@ -118,6 +122,8 @@ services:
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-1
       REPLICA_ROLE: follower
+      LEADER_URL: http://shard-2:8002
+      REPLICATION_POLL_INTERVAL: "0.25"
       SHARD_URL: http://shard-2-follower-1:8002
       COORDINATOR_URL: http://coordinator:8000
     volumes:
@@ -134,6 +140,8 @@ services:
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-2
       REPLICA_ROLE: follower
+      LEADER_URL: http://shard-2:8002
+      REPLICATION_POLL_INTERVAL: "0.25"
       SHARD_URL: http://shard-2-follower-2:8002
       COORDINATOR_URL: http://coordinator:8000
     volumes:

@@ -67,6 +67,8 @@ paths:
     get:
       summary: Read a record
       operationId: readRecord
+      parameters:
+        - $ref: '#/components/parameters/ReadConsistency'
       responses:
         '200':
           description: Record found
@@ -118,6 +120,7 @@ paths:
       summary: Check whether a record exists
       operationId: recordExists
       parameters:
+        - $ref: '#/components/parameters/ReadConsistency'
         - $ref: '#/components/parameters/TableName'
         - $ref: '#/components/parameters/RecordKey'
       responses:
@@ -170,6 +173,15 @@ paths:
 
 components:
   parameters:
+    ReadConsistency:
+      name: consistency
+      in: query
+      required: false
+      description: Eventual reads rotate among available replicas and may return stale data. The selected replica is reported in the X-Replica-Id response header.
+      schema:
+        type: string
+        enum: [leader, eventual]
+        default: leader
     TableName:
       name: table
       in: path

@@ -718,3 +718,40 @@ python scripts/verify_m3_task2.py after --table "$DEMO_TABLE"
 The script deliberately keeps the Coordinator running: its table catalogue is still in memory. It tests each leader directly on a disposable table to validate both logs independently, then verifies the public API separately. It checks version continuity after deletion/recreation, pagination, rejected mutations, durable state and log after restart. Run both phases with the same unique table name; use a fresh name to repeat the demo. Named volumes survive container removal unless explicitly removed (`docker compose down -v` deletes them). Do not use `-v` when testing durability.
 
 Task 2 does not yet apply log entries on followers, persist their offsets, implement quorum reads/W>1 or repair stale records. Those are Tasks 3–4. A local SQLite commit is not protection against loss of the EC2 instance or volume; the cloud deployment and its storage lifecycle remain to be addressed. The M2 limitations above describe the historical baseline, not the current leader storage implementation.
+
+## Task 3: follower synchronisation
+
+Each follower polls its fixed leader's append-only event log in batches of 100.
+Its independent SQLite database persists the applied record state and last offset
+in one transaction. Duplicate events are skipped and gaps are rejected. On
+restart the worker starts from the stored offset, not zero. The polling interval
+is 0.25 seconds by default. Failures are retried; this interval is not a guarantee
+of maximum replication lag.
+
+The internal `GET /internal/replication/status` endpoint exposes the leader's
+latest sequence or the follower's durable offset, startup offset and latest error.
+
+The public READ and EXISTS operations accept `?consistency=eventual` to rotate
+among the three replicas of the selected shard. The response header
+`X-Replica-Id` identifies the serving replica. Unreachable replicas are skipped;
+a valid not-found result may be stale and is not retried. The default is still
+leader-only during Task 3 to preserve the existing client contract. Task 4 will
+implement the configured quorum reads and writes from ADR-009.
+
+### Verify replication and recovery locally
+
+```bash
+docker compose up --build -d
+curl -fsS http://localhost:8080/ready
+DEMO_TABLE="m3_task3_$(date +%s)"
+docker compose exec -T coordinator python - before --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+docker compose stop shard-1-follower-1
+docker compose exec -T coordinator python - outage --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+docker compose start shard-1-follower-1
+docker compose exec -T coordinator python - after --table "$DEMO_TABLE" < scripts/verify_m3_task3.py
+```
+
+Run the three phases with the same unique table and without concurrent writes.
+The test checks both replica sets, two reads per replica when all are available,
+continued operation during a follower outage and recovery of exactly two missing
+events including a tombstone. Do not remove volumes between phases.
