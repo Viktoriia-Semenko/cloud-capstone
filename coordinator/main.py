@@ -1,5 +1,6 @@
+import os
 import httpx
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, status, Response
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
@@ -13,7 +14,8 @@ app = FastAPI(
 
 tables = {}
 records = {}
-shards: dict[str, str] = {}
+shards: dict[str, str] = {}  # logical shard -> leader URL
+replica_sets: dict[str, dict[str, dict[str, str]]] = {}
 hash_ring = ConsistentHashRing(virtual_nodes=100)
 
 
@@ -48,13 +50,49 @@ class ValueUpdate(BaseModel):
 class ShardRegistration(BaseModel):
     shard_id: str = Field(min_length=1)
     url: AnyHttpUrl
+    replica_id: str | None = Field(default=None, min_length=1)
+    role: Literal["leader", "follower"] = "leader"
 
-    @field_validator("shard_id")
+    @field_validator("shard_id", "replica_id")
     @classmethod
-    def validate_shard_id(cls, value: str) -> str:
-        if not value.strip():
+    def validate_shard_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
             raise ValueError("Shard ID must not be blank")
         return value
+
+
+def expected_shards() -> set[str]:
+    return {item.strip() for item in os.getenv("EXPECTED_SHARDS", "").split(",") if item.strip()}
+
+
+def topology_ready() -> bool:
+    expected = expected_shards()
+    return not expected or all(
+        shard_id in shards
+        and len(replica_sets.get(shard_id, {})) >= 3
+        for shard_id in expected
+    )
+
+
+def require_topology() -> None:
+    if not topology_ready():
+        raise HTTPException(status_code=503, detail="Replica sets are not fully registered")
+
+
+@app.get("/ready")
+async def ready():
+    require_topology()
+    return {"status": "ready"}
+
+
+@app.get("/replica-sets")
+async def list_replica_sets():
+    return {
+        "logical_shards": len(replica_sets),
+        "registered_replicas": sum(len(group) for group in replica_sets.values()),
+        "hash_positions": hash_ring.position_count,
+        "replica_sets": {key: list(group.values()) for key, group in sorted(replica_sets.items())},
+    }
 
 
 @app.get("/health")
@@ -84,6 +122,7 @@ def register_table(table: TableDefinition):
     status_code=status.HTTP_201_CREATED,
 )
 async def create_record(table: str, record: RecordCreate):
+    require_topology()
     if table not in tables:
         raise HTTPException(
             status_code=404,
@@ -136,6 +175,7 @@ async def create_record(table: str, record: RecordCreate):
 
 @app.get("/tables/{table}/records/{key}")
 async def read_record(table: str, key: str):
+    require_topology()
     if table not in tables:
         raise HTTPException(
             status_code=404,
@@ -185,6 +225,7 @@ async def read_record(table: str, key: str):
 
 @app.get("/tables/{table}/records/{key}/exists")
 async def record_exists(table: str, key: str):
+    require_topology()
     if table not in tables:
         raise HTTPException(
             status_code=404,
@@ -221,6 +262,7 @@ async def record_exists(table: str, key: str):
 
 @app.put("/tables/{table}/records/{key}")
 async def update_record(table: str, key: str, update: ValueUpdate):
+    require_topology()
     if table not in tables:
         raise HTTPException(
             status_code=404,
@@ -276,6 +318,7 @@ async def update_record(table: str, key: str, update: ValueUpdate):
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def delete_record(table: str, key: str):
+    require_topology()
     if table not in tables:
         raise HTTPException(
             status_code=404,
@@ -330,29 +373,36 @@ async def delete_record(table: str, key: str):
     "/shards/register",
     status_code=status.HTTP_201_CREATED,
 )
-def register_shard(shard: ShardRegistration, response: Response):
+async def register_shard(shard: ShardRegistration, response: Response):
     shard_url = str(shard.url).rstrip("/")
+    replica_id = shard.replica_id or f"{shard.shard_id}-leader"
+    if shard.role == "follower" and shard.replica_id is None:
+        raise HTTPException(status_code=422, detail="Followers require a replica ID")
+    expected = expected_shards()
+    if expected and shard.shard_id not in expected:
+        raise HTTPException(status_code=409, detail="Unknown logical shard")
 
-    existing_url = shards.get(shard.shard_id)
-
-    if existing_url is not None:
-        if existing_url != shard_url:
-            raise HTTPException(
-                status_code=409,
-                detail="Shard ID already registered with another URL",
-            )
-
+    group = replica_sets.get(shard.shard_id, {})
+    member = {"shard_id": shard.shard_id, "replica_id": replica_id,
+              "role": shard.role, "url": shard_url}
+    existing = group.get(replica_id)
+    if existing is not None:
+        if existing != member:
+            raise HTTPException(status_code=409, detail="Conflicting replica registration")
         response.status_code = status.HTTP_200_OK
-        return {
-            "shard_id": shard.shard_id,
-            "url": shard_url,
-        }
+        return member
 
-    shards[shard.shard_id] = shard_url
+    if any(replica["url"] == shard_url or replica["replica_id"] == replica_id
+           for members in replica_sets.values() for replica in members.values()):
+        raise HTTPException(status_code=409, detail="Replica ID or URL already registered")
+    if shard.role == "leader" and shard.shard_id in shards:
+        raise HTTPException(status_code=409, detail="Shard already has a leader")
+    if len(group) >= 3 or (shard.role == "follower" and sum(
+            replica["role"] == "follower" for replica in group.values()) >= 2):
+        raise HTTPException(status_code=409, detail="Replica set is full")
 
-    hash_ring.add_shard(shard.shard_id)
-
-    return {
-        "shard_id": shard.shard_id,
-        "url": shard_url,
-    }
+    replica_sets.setdefault(shard.shard_id, {})[replica_id] = member
+    if shard.role == "leader":
+        shards[shard.shard_id] = shard_url
+        hash_ring.add_shard(shard.shard_id)
+    return member

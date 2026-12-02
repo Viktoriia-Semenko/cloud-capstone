@@ -2,7 +2,7 @@ import pytest
 import httpx
 from fastapi.testclient import TestClient
 
-from coordinator.main import app, tables, records, shards, hash_ring
+from coordinator.main import app, tables, records, shards, hash_ring, replica_sets
 
 
 client = TestClient(app)
@@ -13,6 +13,7 @@ def clear_storage():
     tables.clear()
     records.clear()
     shards.clear()
+    replica_sets.clear()
     hash_ring.clear()
 
     yield
@@ -20,6 +21,7 @@ def clear_storage():
     tables.clear()
     records.clear()
     shards.clear()
+    replica_sets.clear()
     hash_ring.clear()
 
 

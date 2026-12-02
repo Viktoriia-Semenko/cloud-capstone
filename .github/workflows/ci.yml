@@ -40,10 +40,10 @@ jobs:
       - name: Start Docker services
         run: docker compose up --build -d
 
-      - name: Check Coordinator health
+      - name: Check replica-set readiness
         run: |
           for i in {1..20}; do
-            if curl -fsS http://localhost:8080/health; then
+            if curl -fsS http://localhost:8080/ready; then
               exit 0
             fi
             sleep 3

@@ -670,3 +670,30 @@ The existing Milestone 1 infrastructure is reused rather than replaced.
 - `docs/m2-ycsb-baseline.md` — YCSB results and interpretation
 
 The implementation, benchmark configurations, IaC templates and recorded measurements provide evidence for the Milestone 2 defence.
+
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+
+# Milestone 3 — Adding durability with replication (in progress)
+
+## Task 1 — Replica-set topology
+
+The planned topology uses two logical shards with three independent processes each: one fixed leader and two followers. Only leaders participate in the existing logical-shard routing map; replicas do not add positions to the consistent hash ring. The public CRUD interface remains unchanged. At this stage followers register and reject direct writes, but do not yet copy data. Replication, durable storage, offset recovery and quorums are subsequent tasks.
+
+Local verification (use a disposable dataset; existing M2 records are in memory):
+
+```bash
+python -m pytest -q
+docker compose up --build -d
+docker compose ps
+curl -fsS http://localhost:8080/ready
+curl -fsS http://localhost:8080/replica-sets | python -m json.tool
+```
+
+Expect two logical shards, six registered replicas and 200 virtual hash positions. `/ready` checks initial registration, not ongoing liveness. All processes are on one host at this stage. AWS deployment is deferred until the remaining replication and persistence tasks are implemented.

@@ -3,11 +3,20 @@ import httpx
 from typing import Any
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import FastAPI, HTTPException, status, Depends
 from pydantic import BaseModel, Field, field_validator
 
 
 SHARD_ID = os.getenv("SHARD_ID", "shard-1")
+REPLICA_ID = os.getenv("REPLICA_ID", f"{SHARD_ID}-leader")
+REPLICA_ROLE = os.getenv("REPLICA_ROLE", "leader")
+if REPLICA_ROLE not in {"leader", "follower"}:
+    raise ValueError("REPLICA_ROLE must be leader or follower")
+
+
+def require_leader():
+    if REPLICA_ROLE != "leader":
+        raise HTTPException(status_code=403, detail="Followers do not accept client writes")
 
 
 @asynccontextmanager
@@ -24,12 +33,14 @@ async def lifespan(app: FastAPI):
             f"{coordinator_url}/shards/register",
             json={
                 "shard_id": SHARD_ID,
+                "replica_id": REPLICA_ID,
+                "role": REPLICA_ROLE,
                 "url": shard_url,
             },
         )
         response.raise_for_status()
 
-    print(f"Registered {SHARD_ID} with Coordinator")
+    print(f"Registered {REPLICA_ID} ({REPLICA_ROLE}) for {SHARD_ID} with Coordinator")
 
     yield
 
@@ -67,12 +78,15 @@ def health():
         "status": "ok",
         "service": "shard",
         "shard_id": SHARD_ID,
+        "replica_id": REPLICA_ID,
+        "role": REPLICA_ROLE,
     }
 
 
 @app.post(
     "/internal/tables/{table}/records",
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_leader)],
 )
 def create_record(table: str, record: RecordCreate):
     table_records = records.setdefault(table, {})
@@ -116,7 +130,7 @@ def record_exists(table: str, key: str):
     }
 
 
-@app.put("/internal/tables/{table}/records/{key}")
+@app.put("/internal/tables/{table}/records/{key}", dependencies=[Depends(require_leader)])
 def update_record(table: str, key: str, update: ValueUpdate):
     table_records = records.get(table, {})
 
@@ -137,6 +151,7 @@ def update_record(table: str, key: str, update: ValueUpdate):
 @app.delete(
     "/internal/tables/{table}/records/{key}",
     status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_leader)],
 )
 def delete_record(table: str, key: str):
     table_records = records.get(table, {})
