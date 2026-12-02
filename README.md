@@ -807,3 +807,21 @@ docker compose exec -T coordinator python - after --table "$DEMO_TABLE" < script
 CI runs a separate quorum matrix job for all three strict configurations in
 addition to the existing Python, leader durability, follower recovery and Java
 integration jobs. The Java tests are not performance benchmarks.
+
+## YCSB benchmark
+
+The original YCSB binding and Workloads A and B are reused with 1,000 records, 1,000 measured operations, one thread and unlimited target throughput. The reference measurements are in `docs/m2-ycsb-baseline.md`.
+
+Deploy the same committed revision to an isolated `capstone-m3-benchmark` stack on a t3.small EC2 instance using `deploy-cloudshell.sh` or the manual Milestone 3 CD workflow. Use W/R pairs 1/3, 2/2 and 3/1. Benchmark from the same client location and keep the server type, region, workloads and settings consistent with M2. Each configuration starts on a fresh benchmark instance; do not replace an application stack containing data you need.
+
+```bash
+bash benchmark/run-ycsb.sh "$URL" baseline w1-r3
+```
+
+Repeat with the corresponding URL and label for `w2-r2` and `w3-r1`. The script checks the quorum before and after the run and validates the successful load and measured operation counts. Save the three reported result directories. Generate the comparison after all runs:
+
+```bash
+python3 benchmark/summarise-m3.py --runs "$RUN_W1" "$RUN_W2" "$RUN_W3" > docs/m3-ycsb-comparison.md
+```
+
+Inspect the comparison and add an interpretation based on the measured results. Retain the original output and configuration files. Delete the disposable benchmark stack after testing. Local Docker volumes are not protection against EC2 replacement. Merkle anti-entropy was not implemented because it is optional.

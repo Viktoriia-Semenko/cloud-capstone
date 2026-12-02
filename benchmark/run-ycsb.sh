@@ -7,6 +7,12 @@ MODULE="$ROOT/benchmark/ycsb-binding"
 URL="${1:-http://localhost:8080}"
 MODE="${2:-smoke}"
 URL="${URL%/}"
+LABEL="${3:-}"
+
+if [[ -n "$LABEL" && "$LABEL" != w1-r3 && "$LABEL" != w2-r2 && "$LABEL" != w3-r1 ]]; then
+    echo "Expected label such as w1-r3"
+    exit 1
+fi
 
 if [[ "$MODE" == "smoke" ]]; then
     RECORDS=30
@@ -15,17 +21,34 @@ elif [[ "$MODE" == "baseline" ]]; then
     RECORDS=1000
     OPERATIONS=1000
 else
-    echo "Usage: $0 <coordinator-url> <smoke|baseline>"
+    echo "Usage: $0 <coordinator-url> <smoke|baseline> [w1-r3|w2-r2|w3-r1]"
     exit 1
 fi
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-OUT="$ROOT/benchmark/results/${STAMP}_${MODE}"
+OUT="$ROOT/benchmark/results/${STAMP}_${MODE}${LABEL:+_$LABEL}"
 
 mkdir -p "$OUT"
 
 echo "Checking Coordinator..."
 curl -fsS "$URL/health" >/dev/null
+
+if [[ -n "$LABEL" ]]; then
+    curl -fsS "$URL/ready" >/dev/null
+    curl -fsS "$URL/quorum" > "$OUT/quorum.json"
+    python3 - "$OUT/quorum.json" "$LABEL" <<'PYTHON'
+import json
+import sys
+from pathlib import Path
+
+actual = json.loads(Path(sys.argv[1]).read_text())
+label = sys.argv[2]
+expected = {"N": 3, "W": int(label[1]), "R": int(label[4])}
+if actual != expected:
+    raise SystemExit(f"Unexpected quorum: {actual}; expected {expected}")
+print(f"Verified quorum: {actual}")
+PYTHON
+fi
 
 echo "Building YCSB binding..."
 
@@ -48,6 +71,7 @@ CP="$MODULE/target/classes:$(cat "$MODULE/target/classpath.txt")"
 } > "$OUT/environment.txt"
 
 for WORKLOAD in a b; do
+    UPPER=$(printf "%s" "$WORKLOAD" | tr "[:lower:]" "[:upper:]")
     TABLE="ycsb_${WORKLOAD}_$(date +%s)_$$"
     PROPERTIES="$MODULE/workloads/workload-${WORKLOAD}.properties"
 
@@ -60,7 +84,7 @@ for WORKLOAD in a b; do
 
     cp "$PROPERTIES" "$OUT/${WORKLOAD}-configuration.properties"
 
-    echo "Loading Workload ${WORKLOAD^^}..."
+    echo "Loading Workload $UPPER..."
 
     java -cp "$CP" site.ycsb.Client \
         -load \
@@ -76,7 +100,7 @@ for WORKLOAD in a b; do
             exit 1
         }
 
-    echo "Running Workload ${WORKLOAD^^}..."
+    echo "Running Workload $UPPER..."
 
     java -cp "$CP" site.ycsb.Client \
         -t \
@@ -92,12 +116,18 @@ for WORKLOAD in a b; do
             exit 1
         }
 
-    echo "Workload ${WORKLOAD^^} completed."
+    echo "Workload $UPPER completed."
 
     grep -E '^\[(OVERALL|READ|UPDATE)\]' \
         "$OUT/${WORKLOAD}-run.txt" || true
 done
 
 echo ""
+if [[ -n "$LABEL" ]]; then
+    curl -fsS "$URL/quorum" > "$OUT/quorum-after.json"
+    cmp "$OUT/quorum.json" "$OUT/quorum-after.json"
+    python3 "$ROOT/benchmark/summarise-m3.py" --validate "$OUT" "$RECORDS" "$OPERATIONS"
+fi
+
 echo "Benchmark results saved in:"
 echo "$OUT"

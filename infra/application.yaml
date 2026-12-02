@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 
-Description: Milestone 2 - Coordinator and two shards on EC2
+Description: Milestone 3 - Coordinator and two replica sets on EC2
 
 Parameters:
   VpcId:
@@ -18,6 +18,16 @@ Parameters:
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+  WriteQuorum:
+    Type: String
+    Default: "1"
+    AllowedValues: ["1", "2", "3"]
+
+  ReadQuorum:
+    Type: String
+    Default: "3"
+    AllowedValues: ["1", "2", "3"]
 
   CodeRevision:
     Type: String
@@ -63,7 +73,7 @@ Resources:
 
       Tags:
         - Key: Name
-          Value: capstone-m2-application
+          Value: !Sub "${AWS::StackName}-instance"
 
       UserData:
         Fn::Base64: !Sub |
@@ -101,6 +111,8 @@ Resources:
             --strip-components=1
 
           cd /opt/cloud-capstone
+
+          printf "WRITE_QUORUM=%s\nREAD_QUORUM=%s\n" '${WriteQuorum}' '${ReadQuorum}' > .env
 
           docker compose -f compose.aws.yaml up --build -d
 
