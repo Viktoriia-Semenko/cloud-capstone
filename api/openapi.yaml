@@ -3,10 +3,10 @@ openapi: 3.0.3
 info:
   title: Cloud Capstone Key-Value Store API
   version: 1.0.0
-  description: REST API for the Milestone 2 sharded key-value store.
+  description: REST API for the Milestone 3 replicated key-value store.
 
 servers:
-  - url: http://localhost:8000
+  - url: http://localhost:8080
 
 paths:
   /tables:
@@ -164,6 +164,28 @@ paths:
         '503':
           description: Replica-set registration incomplete
 
+  /quorum:
+    get:
+      summary: Inspect the configured strict quorum
+      responses:
+        '200':
+          description: Replication factor and read/write quorum values
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [N, W, R]
+                properties:
+                  N:
+                    type: integer
+                    example: 3
+                  W:
+                    type: integer
+                    example: 1
+                  R:
+                    type: integer
+                    example: 3
+
   /replica-sets:
     get:
       summary: Inspect logical shard membership and hash ring size
@@ -177,11 +199,11 @@ components:
       name: consistency
       in: query
       required: false
-      description: Eventual reads rotate among available replicas and may return stale data. The selected replica is reported in the X-Replica-Id response header.
+      description: Quorum reads use the configured R and select the newest version. Eventual reads rotate among available replicas and may return stale data. Leader reads bypass the quorum.
       schema:
         type: string
-        enum: [leader, eventual]
-        default: leader
+        enum: [quorum, leader, eventual]
+        default: quorum
     TableName:
       name: table
       in: path
@@ -315,7 +337,7 @@ components:
             $ref: '#/components/schemas/Error'
 
     ShardUnavailable:
-      description: Responsible shard is unavailable
+      description: Responsible shard or requested quorum is unavailable; a timed-out write may already be stored
       content:
         application/json:
           schema:

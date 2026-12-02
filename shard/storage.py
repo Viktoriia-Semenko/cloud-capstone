@@ -288,3 +288,50 @@ class SQLiteStore:
             """,
             (table, key, payload, version, int(deleted)),
         )
+
+
+    def repair_state(self, table: str, key: str, state: dict[str, Any]) -> bool:
+        version = state["version"]
+        deleted = state["deleted"]
+        value = state["value"]
+
+        if type(version) is not int or version < 1:
+            raise ValueError("Invalid repair version")
+
+        if type(deleted) is not bool or deleted != (value is None):
+            raise ValueError("Invalid repair state")
+
+        if not deleted and not isinstance(value, dict):
+            raise ValueError("Invalid repair value")
+
+        with self._transaction() as db:
+            row = db.execute(
+                "SELECT * FROM records WHERE table_name=? AND record_key=?",
+                (table, key),
+            ).fetchone()
+            current = self._state(row, key)
+
+            if version < current["version"]:
+                return False
+
+            if version == current["version"]:
+                if current["value"] != value or current["deleted"] != deleted:
+                    raise ValueError("Conflicting state for the same version")
+
+                return False
+
+            payload = (
+                None if deleted else json.dumps(value, ensure_ascii=False, allow_nan=False)
+            )
+
+            db.execute(
+                """
+                INSERT INTO records(table_name, record_key, value_json, version, deleted)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(table_name, record_key) DO UPDATE SET
+                    value_json=excluded.value_json, version=excluded.version, deleted=excluded.deleted
+                """,
+                (table, key, payload, version, int(deleted)),
+            )
+
+        return True

@@ -8,8 +8,10 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
+from coordinator.quorum import ReplicaState
 from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
+from shard.write_quorum import wait_for_write_quorum, write_settings
 
 
 SHARD_ID = os.getenv("SHARD_ID", "shard-1")
@@ -40,6 +42,9 @@ def require_leader():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     get_store()
+
+    if REPLICA_ROLE == "leader":
+        write_settings()
 
     coordinator_url = os.getenv(
         "COORDINATOR_URL",
@@ -122,13 +127,26 @@ def health():
     }
 
 
-def write_mutation(table: str, key: str, operation: str, value=None):
+async def write_mutation(table: str, key: str, operation: str, value=None):
     try:
-        return get_store().mutate(table, key, operation, value)
+        writes, urls, timeout = write_settings()
+        event = await asyncio.to_thread(
+            get_store().mutate, table, key, operation, value
+        )
     except RecordExists:
         raise HTTPException(status_code=409, detail="Record already exists") from None
     except RecordMissing:
         raise HTTPException(status_code=404, detail="Record not found") from None
+
+    if not await wait_for_write_quorum(
+        event["sequence"], REPLICA_ID, writes, urls, timeout
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Write quorum unavailable; mutation may already be stored",
+        )
+
+    return event
 
 
 @app.post(
@@ -136,8 +154,8 @@ def write_mutation(table: str, key: str, operation: str, value=None):
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_leader)],
 )
-def create_record(table: str, record: RecordCreate):
-    event = write_mutation(table, record.key, "CREATE", record.value)
+async def create_record(table: str, record: RecordCreate):
+    event = await write_mutation(table, record.key, "CREATE", record.value)
 
     return {"key": event["key"], "value": event["value"]}
 
@@ -159,13 +177,28 @@ def record_exists(table: str, key: str):
 
 @app.get("/internal/tables/{table}/records/{key}/state")
 def record_state(table: str, key: str):
-    """Internal version-aware read; tombstones are visible here, not in public CRUD."""
     return get_store().read_state(table, key)
 
 
+@app.put("/internal/tables/{table}/records/{key}/repair")
+def repair_record(table: str, key: str, state: ReplicaState):
+    if REPLICA_ROLE != "follower":
+        raise HTTPException(status_code=403, detail="Only followers accept read repair")
+
+    if key != state.key or state.version < 1:
+        raise HTTPException(status_code=422, detail="Invalid repair state")
+
+    try:
+        repaired = get_store().repair_state(table, key, state.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+
+    return {"repaired": repaired}
+
+
 @app.put("/internal/tables/{table}/records/{key}", dependencies=[Depends(require_leader)])
-def update_record(table: str, key: str, update: ValueUpdate):
-    event = write_mutation(table, key, "UPDATE", update.value)
+async def update_record(table: str, key: str, update: ValueUpdate):
+    event = await write_mutation(table, key, "UPDATE", update.value)
 
     return {"key": key, "value": event["value"]}
 
@@ -175,8 +208,8 @@ def update_record(table: str, key: str, update: ValueUpdate):
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_leader)],
 )
-def delete_record(table: str, key: str):
-    write_mutation(table, key, "DELETE")
+async def delete_record(table: str, key: str):
+    await write_mutation(table, key, "DELETE")
 
 
 @app.get("/internal/replication/log", dependencies=[Depends(require_leader)])
@@ -184,7 +217,6 @@ def replication_log(
     after: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=1000),
 ):
-    """Read-only, paginated fan-out source; each follower supplies its own offset."""
     return get_store().read_events(after, limit)
 
 

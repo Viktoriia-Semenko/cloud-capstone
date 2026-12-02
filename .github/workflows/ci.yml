@@ -160,3 +160,55 @@ jobs:
       - name: Stop Docker services
         if: always()
         run: docker compose down
+
+  quorum:
+    name: Quorum W=${{ matrix.w }} R=${{ matrix.r }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - w: 1
+            r: 3
+          - w: 2
+            r: 2
+          - w: 3
+            r: 1
+    env:
+      WRITE_QUORUM: ${{ matrix.w }}
+      READ_QUORUM: ${{ matrix.r }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Start Docker services
+        run: docker compose up --build -d
+
+      - name: Check replica-set readiness
+        run: |
+          for i in {1..20}; do
+            if curl -fsS --max-time 3 http://localhost:8080/ready; then
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Verify quorum and recovery
+        run: |
+          DEMO_TABLE="m3_task4_$(date +%s)"
+          docker compose exec -T coordinator python - before --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+          docker compose stop shard-1-follower-1
+          docker compose exec -T coordinator python - outage --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+          docker compose start shard-1-follower-1
+          docker compose exec -T coordinator python - after --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+
+      - name: Show Docker logs on failure
+        if: failure()
+        run: docker compose logs --tail=100
+
+      - name: Stop Docker services
+        if: always()
+        run: docker compose down

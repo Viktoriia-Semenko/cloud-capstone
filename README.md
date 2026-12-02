@@ -755,3 +755,55 @@ Run the three phases with the same unique table and without concurrent writes.
 The test checks both replica sets, two reads per replica when all are available,
 continued operation during a follower outage and recovery of exactly two missing
 events including a tombstone. Do not remove volumes between phases.
+
+
+## Task 4: Configurable quorum and read repair
+
+The default strict configuration is N=3, W=1, R=3. Set `WRITE_QUORUM` and
+`READ_QUORUM` in the environment before starting Compose to select W=2/R=2
+or W=3/R=1. Both the coordinator and leaders use the same W setting. A
+configuration that violates W+R>N is rejected by the coordinator. Restart the
+whole Compose stack when changing settings; keep volumes and register a new
+test table because the coordinator's table catalogue is still in memory.
+
+```bash
+export WRITE_QUORUM=2 READ_QUORUM=2
+docker compose down
+docker compose up --build -d
+curl -fsS http://localhost:8080/quorum
+```
+
+The leader commits the local record and log atomically, then for W>1 waits for
+at least W-1 distinct followers to report a durable offset at or beyond the
+mutation's sequence. A timeout returns HTTP 503; the mutation may already be
+stored and replayed later. This is not a distributed atomic commit protocol.
+
+Default READ and EXISTS query R distinct replicas in rotating order, compare
+versions and return the newest state, including tombstones. An insufficient
+quorum returns HTTP 503. `consistency=eventual` reads one available replica
+and may be stale; `consistency=leader` bypasses the quorum. Successful quorum
+reads expose `X-Quorum-Replicas`, `X-Record-Version`, and
+`X-Repaired-Replicas` headers. The last header is empty if no repair was applied.
+
+Read repair writes a newer snapshot to a stale follower in a SQLite transaction.
+It never advances the log offset: subsequent ordered replay skips older record
+versions and continues applying unrelated events. A stale repair cannot replace
+a newer value. Equal-version conflicts return errors rather than being resolved.
+The internal repair API is trusted within the Compose network, not a public
+client API. This design has no automatic leader failover, no guarantee of
+linearizability, and no guarantee against loss of the entire EC2 host.
+
+Run the verification for any strict configuration (use a fresh table):
+
+```bash
+DEMO_TABLE="m3_task4_$(date +%s)"
+docker compose exec -T coordinator python - before --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+docker compose stop shard-1-follower-1
+docker compose exec -T coordinator python - outage --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+docker compose start shard-1-follower-1
+docker compose exec -T coordinator python - after --table "$DEMO_TABLE" < scripts/verify_m3_task4.py
+```
+
+CI runs a separate quorum matrix job for all three strict configurations in
+addition to the existing Python, leader durability, follower recovery and Java
+integration jobs. The Java tests are not performance benchmarks.

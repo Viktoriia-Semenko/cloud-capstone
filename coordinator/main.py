@@ -5,6 +5,10 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, status, Response
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
+from coordinator.quorum import QuorumConfig, read_quorum
+
+
+QUORUM = QuorumConfig.from_env()
 
 app = FastAPI(
     title="Cloud Capstone Coordinator",
@@ -146,6 +150,12 @@ async def create_record(table: str, record: RecordCreate):
                 detail="Shard unavailable",
             ) from None
 
+        if shard_response.status_code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail=shard_response.json()["detail"],
+            )
+
         if shard_response.status_code == 409:
             raise HTTPException(
                 status_code=409,
@@ -174,7 +184,7 @@ async def create_record(table: str, record: RecordCreate):
     }
 
 
-async def balanced_read(shard_id: str, path: str):
+def rotated_members(shard_id: str):
     members = sorted(
         replica_sets.get(shard_id, {}).values(),
         key=lambda replica: replica["replica_id"],
@@ -188,6 +198,12 @@ async def balanced_read(shard_id: str, path: str):
     next_position = position + 1
     read_positions[shard_id] = next_position
     candidates = members[start:] + members[:start]
+
+    return candidates, next_position
+
+
+async def balanced_read(shard_id: str, path: str):
+    candidates, next_position = rotated_members(shard_id)
 
     async with httpx.AsyncClient(timeout=2.0) as client:
         for skipped, replica in enumerate(candidates):
@@ -205,12 +221,30 @@ async def balanced_read(shard_id: str, path: str):
     raise HTTPException(status_code=503, detail="No available replicas")
 
 
+@app.get("/quorum")
+async def quorum_configuration():
+    return {"N": 3, "W": QUORUM.writes, "R": QUORUM.reads}
+
+
+def use_quorum(shard_id, consistency):
+    return consistency == "quorum" and (
+        bool(expected_shards()) or len(replica_sets.get(shard_id, {})) == 3
+    )
+
+
+async def quorum_state(shard_id, table, key):
+    members, _ = rotated_members(shard_id)
+    path = f"/internal/tables/{table}/records/{key}"
+
+    return await read_quorum(members, path, key, QUORUM.reads)
+
+
 @app.get("/tables/{table}/records/{key}")
 async def read_record(
     table: str,
     key: str,
     response: Response,
-    consistency: Literal["leader", "eventual"] = "leader",
+    consistency: Literal["quorum", "leader", "eventual"] = "quorum",
 ):
     require_topology()
     if table not in tables:
@@ -221,6 +255,21 @@ async def read_record(
 
     if shards:
         shard_id = hash_ring.get_shard(table, key)
+
+        if use_quorum(shard_id, consistency):
+            state, headers = await quorum_state(shard_id, table, key)
+
+            if state.deleted:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Record not found",
+                    headers=headers,
+                )
+
+            response.headers.update(headers)
+
+            return {"key": key, "value": state.value}
+
         if consistency == "eventual":
             result, replica_id = await balanced_read(
                 shard_id,
@@ -284,7 +333,7 @@ async def record_exists(
     table: str,
     key: str,
     response: Response,
-    consistency: Literal["leader", "eventual"] = "leader",
+    consistency: Literal["quorum", "leader", "eventual"] = "quorum",
 ):
     require_topology()
     if table not in tables:
@@ -295,6 +344,13 @@ async def record_exists(
 
     if shards:
         shard_id = hash_ring.get_shard(table, key)
+
+        if use_quorum(shard_id, consistency):
+            state, headers = await quorum_state(shard_id, table, key)
+            response.headers.update(headers)
+
+            return {"exists": not state.deleted}
+
         if consistency == "eventual":
             result, replica_id = await balanced_read(
                 shard_id,
@@ -365,6 +421,12 @@ async def update_record(table: str, key: str, update: ValueUpdate):
                 detail="Shard unavailable",
             ) from None
 
+        if shard_response.status_code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail=shard_response.json()["detail"],
+            )
+
         if shard_response.status_code == 404:
             raise HTTPException(
                 status_code=404,
@@ -419,6 +481,12 @@ async def delete_record(table: str, key: str):
                 status_code=503,
                 detail="Shard unavailable",
             ) from None
+
+        if shard_response.status_code == 503:
+            raise HTTPException(
+                status_code=503,
+                detail=shard_response.json()["detail"],
+            )
 
         if shard_response.status_code == 404:
             raise HTTPException(
