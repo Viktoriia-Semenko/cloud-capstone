@@ -684,7 +684,7 @@ The implementation, benchmark configurations, IaC templates and recorded measure
 
 ## Task 1 — Replica-set topology
 
-The planned topology uses two logical shards with three independent processes each: one fixed leader and two followers. Only leaders participate in the existing logical-shard routing map; replicas do not add positions to the consistent hash ring. The public CRUD interface remains unchanged. At this stage followers register and reject direct writes, but do not yet copy data. Replication, durable storage, offset recovery and quorums are subsequent tasks.
+The topology uses two logical shards with three independent storage processes each: one fixed leader and two followers. Only logical shard IDs participate in the consistent hash ring. The public CRUD interface remains unchanged. Followers reject direct client writes and replicate the leader’s durable ordered log. Tasks 2–4 describe storage, offset recovery and quorum operations.
 
 Local verification (use a disposable dataset; existing M2 records are in memory):
 
@@ -696,11 +696,11 @@ curl -fsS http://localhost:8080/ready
 curl -fsS http://localhost:8080/replica-sets | python -m json.tool
 ```
 
-Expect two logical shards, six registered replicas and 200 virtual hash positions. `/ready` checks initial registration, not ongoing liveness. All processes are on one host at this stage. AWS deployment is deferred until the remaining replication and persistence tasks are implemented.
+Expect two logical shards, six registered replicas and 200 virtual hash positions. `/ready` checks initial registration, not ongoing liveness. All processes run on one host in both local and AWS deployments. The AWS benchmark deployment is documented below.
 
 ## Task 2 — Durable leader storage and event log
 
-Every storage process now opens its own SQLite database (`SHARD_DB_PATH`), with a separate named Docker volume per replica in both Compose configurations. Leader mutations update the materialised record and append an event in one transaction (`BEGIN IMMEDIATE`, WAL, `synchronous=FULL`). A successful client write means the leader's local transaction committed (W=1 at this stage). Public REST responses remain unchanged. A deletion retains a versioned tombstone, and recreating the same key continues its version counter.
+Every storage process now opens its own SQLite database (`SHARD_DB_PATH`), with a separate named Docker volume per replica in both Compose configurations. Leader mutations update the materialised record and append an event in one transaction (`BEGIN IMMEDIATE`, WAL, `synchronous=FULL`). With W=1, a successful client write means the leader's local transaction committed. Task 4 describes the additional acknowledgements required for W>1. Public REST responses remain unchanged. A deletion retains a versioned tombstone, and recreating the same key continues its version counter.
 
 The leader provides `GET /internal/replication/log?after=0&limit=100`, returning `events` and `next_offset`. The `after` value is an exclusive sequence cursor; `limit` is 1–1000. Each event contains `sequence`, `table`, `key`, `operation`, `value`, `version` and `deleted`. Reading a page is non-destructive, so multiple followers can independently consume the same log. `GET /internal/tables/{table}/records/{key}/state` returns `key`, `value`, `version` and `deleted`; version 0 represents a key never written. These internal interfaces are not part of the public Coordinator API. Local leader ports 18001 and 18002 are bound to loopback for demonstration only.
 
@@ -717,7 +717,7 @@ python scripts/verify_m3_task2.py after --table "$DEMO_TABLE"
 
 The script deliberately keeps the Coordinator running: its table catalogue is still in memory. It tests each leader directly on a disposable table to validate both logs independently, then verifies the public API separately. It checks version continuity after deletion/recreation, pagination, rejected mutations, durable state and log after restart. Run both phases with the same unique table name; use a fresh name to repeat the demo. Named volumes survive container removal unless explicitly removed (`docker compose down -v` deletes them). Do not use `-v` when testing durability.
 
-Task 2 does not yet apply log entries on followers, persist their offsets, implement quorum reads/W>1 or repair stale records. Those are Tasks 3–4. A local SQLite commit is not protection against loss of the EC2 instance or volume; the cloud deployment and its storage lifecycle remain to be addressed. The M2 limitations above describe the historical baseline, not the current leader storage implementation.
+Tasks 3–4 add follower replay, durable offsets, configurable quorums and read repair. A local SQLite commit is not protection against loss of the EC2 instance or volume; explicit application-stack replacement destroys the local data. The M2 limitations above describe the historical baseline, not the current leader storage implementation.
 
 ## Task 3: follower synchronisation
 
@@ -734,9 +734,8 @@ latest sequence or the follower's durable offset, startup offset and latest erro
 The public READ and EXISTS operations accept `?consistency=eventual` to rotate
 among the three replicas of the selected shard. The response header
 `X-Replica-Id` identifies the serving replica. Unreachable replicas are skipped;
-a valid not-found result may be stale and is not retried. The default is still
-leader-only during Task 3 to preserve the existing client contract. Task 4 will
-implement the configured quorum reads and writes from ADR-009.
+a valid not-found result may be stale and is not retried. The final default
+is the configured quorum mode described in Task 4.
 
 ### Verify replication and recovery locally
 
