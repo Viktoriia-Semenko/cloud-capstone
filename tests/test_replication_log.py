@@ -47,11 +47,15 @@ def test_reopen_preserves_records_tombstones_and_log(store):
     reopened = SQLiteStore(store.path)
 
     assert reopened.read_state("t", "live")["value"] == {"n": 1}
-    assert reopened.read_state("t", "gone") == {
+    gone = reopened.read_state("t", "gone")
+    assert gone == {
         "key": "gone",
         "value": None,
         "version": 2,
         "deleted": True,
+        "timestamp_ns": store.read_events()["events"][-1]["timestamp_ns"],
+        "origin": "shard-1",
+        "timestamp_legacy": False,
     }
     assert reopened.read_events() == store.read_events()
     assert reopened.mutate("t", "live", "UPDATE", {"n": 2})["sequence"] == 4
@@ -131,11 +135,15 @@ def test_http_crud_state_and_log(monkeypatch, tmp_path):
     assert client.delete(path + "/1").status_code == 204
     assert client.get(path + "/1").status_code == 404
     assert client.get(path + "/1/exists").json() == {"exists": False}
-    assert client.get(path + "/1/state").json() == {
+    state = client.get(path + "/1/state").json()
+    assert state == {
         "key": "1",
         "value": None,
         "version": 3,
         "deleted": True,
+        "timestamp_ns": service.get_store().read_events()["events"][-1]["timestamp_ns"],
+        "origin": service.SHARD_ID,
+        "timestamp_legacy": False,
     }
 
     log = client.get(

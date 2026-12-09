@@ -5,6 +5,7 @@ from typing import Any
 
 import httpx
 
+from coordinator.versioning import validate_timestamp
 from observability.tracing import traced_client
 from fastapi import HTTPException
 from pydantic import BaseModel, StrictBool, StrictInt, ValidationError, model_validator
@@ -35,6 +36,9 @@ class ReplicaState(BaseModel):
     value: dict[str, Any] | None
     version: StrictInt
     deleted: StrictBool
+    timestamp_ns: StrictInt
+    origin: str
+    timestamp_legacy: StrictBool
 
     @model_validator(mode="after")
     def validate_state(self):
@@ -44,6 +48,7 @@ class ReplicaState(BaseModel):
         if self.deleted != (self.value is None):
             raise ValueError("Invalid deletion state")
 
+        validate_timestamp(self.model_dump())
         return self
 
 
@@ -116,6 +121,8 @@ async def read_quorum(members, path, key, count):
     headers = {
         "X-Quorum-Replicas": ",".join(replica["replica_id"] for replica, _ in states),
         "X-Record-Version": str(newest.version),
+        "X-Record-Timestamp-Ns": str(newest.timestamp_ns),
+        "X-Record-Timestamp-Legacy": str(newest.timestamp_legacy).lower(),
         "X-Repaired-Replicas": ",".join(item for item in repairs if item),
     }
 

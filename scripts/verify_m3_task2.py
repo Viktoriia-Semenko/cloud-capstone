@@ -68,13 +68,16 @@ def events_for_table(client, leader, table):
 def verify_state(client, leader, table):
     path = f"{leader}/internal/tables/{table}/records"
 
-    assert request(client, "GET", path + "/101/state", 200) == {
+    live = request(client, "GET", path + "/101/state", 200)
+    gone = request(client, "GET", path + "/102/state", 200)
+    fields = ("key", "value", "version", "deleted")
+    assert {field: live[field] for field in fields} == {
         "key": "101",
         "value": {"name": "Kate"},
         "version": 4,
         "deleted": False,
     }
-    assert request(client, "GET", path + "/102/state", 200) == {
+    assert {field: gone[field] for field in fields} == {
         "key": "102",
         "value": None,
         "version": 2,
@@ -96,6 +99,15 @@ def verify_state(client, leader, table):
 
     assert events[2]["deleted"] and events[2]["value"] is None
     assert events[5]["deleted"] and events[5]["value"] is None
+
+    for state, event in ((live, events[3]), (gone, events[5])):
+        for field in ("timestamp_ns", "origin", "timestamp_legacy"):
+            assert state[field] == event[field]
+        assert state["timestamp_ns"] > 0 and state["origin"]
+        assert state["timestamp_legacy"] is False
+    for key in ("101", "102"):
+        timestamps = [e["timestamp_ns"] for e in events if e["key"] == key]
+        assert timestamps == sorted(set(timestamps))
 
     seq = [e["sequence"] for e in events]
     assert seq == sorted(set(seq))

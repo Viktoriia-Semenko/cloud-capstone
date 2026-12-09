@@ -1044,3 +1044,31 @@ volume, healthy latency, idle traffic, valid lag, invalid/missing telemetry and
 node failure/recovery. Actual high-latency and sustained-lag measurements under
 load are separate from those deterministic rule tests; no synthetic metrics are
 injected into the running application.
+
+### Timestamp versioning (Task 2.1)
+
+Record states and ordered replication events now retain `timestamp_ns` (UTC epoch
+nanoseconds), `origin` (stable logical shard ID) and `timestamp_legacy`. The leader
+assigns `max(time.time_ns(), previous_key_timestamp + 1)` inside the same SQLite
+transaction as the record and log append. Deletes retain the timestamp as a tombstone.
+Integer `version` and log `sequence` retain their M3 meanings. Followers and read repair
+preserve the original metadata rather than generating new timestamps.
+
+Existing databases are upgraded in place. Legacy rows and events use their old
+integer version as a synthetic timestamp, marked `timestamp_legacy=true`, and their
+logical shard as origin. This is not a historical UTC timestamp. Offsets, values,
+log sequence and M4 `created_at` (lag telemetry) are preserved. Keep the existing
+volumes and upgrade all replicas and the coordinator together (mixed M3/M4 internal
+wire formats are not supported). Back up the volumes before upgrading real data.
+
+At this intermediate step, winner selection still uses M3 integer ordering; the
+shared timestamp/origin LWW comparator is the next task (2.2). The public CRUD JSON
+is unchanged. Quorum reads now include `X-Record-Timestamp-Ns` and
+`X-Record-Timestamp-Legacy` alongside `X-Record-Version`.
+
+Verify with `python -m pytest -q tests/test_timestamp_versioning.py` and the full
+suite, then rebuild with `docker compose up --build -d --force-recreate` (do not
+remove volumes). Create, update and read a fresh record through the coordinator:
+the two quorum read responses should report increasing version and timestamp
+headers. The tests also verify clock regression, concurrent writes, legacy migration,
+follower replay, read repair, and invalid metadata rejection.

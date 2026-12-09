@@ -5,6 +5,8 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from coordinator.versioning import MAX_TIMESTAMP, valid_origin, validate_timestamp
+
 
 class RecordExists(Exception):
     pass
@@ -15,8 +17,11 @@ class RecordMissing(Exception):
 
 
 class SQLiteStore:
-    def __init__(self, path: str):
+    def __init__(self, path: str, origin: str = "shard-1"):
+        if not valid_origin(origin):
+            raise ValueError("Invalid shard origin")
         self.path = path
+        self.origin = origin
         Path(path).parent.mkdir(parents=True, exist_ok=True)
 
         with closing(self._connect()) as db:
@@ -56,6 +61,21 @@ class SQLiteStore:
             if "created_at" not in columns:
                 db.execute("ALTER TABLE events ADD COLUMN created_at REAL")
 
+        # Upgrade both tables atomically; integer versions are synthetic order,
+        # not historical wall-clock timestamps. Keep offsets and lag timestamps.
+        with self._transaction() as db:
+            for table in ("records", "events"):
+                columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+                for name, kind in (("timestamp_ns", "INTEGER"), ("origin", "TEXT"),
+                                   ("timestamp_legacy", "INTEGER")):
+                    if name not in columns:
+                        db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+                db.execute(
+                    f"UPDATE {table} SET timestamp_ns=version, origin=?, timestamp_legacy=1 "
+                    "WHERE timestamp_ns IS NULL AND origin IS NULL AND timestamp_legacy IS NULL",
+                    (self.origin,),
+                )
+
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
         db.row_factory = sqlite3.Row
@@ -78,7 +98,8 @@ class SQLiteStore:
     @staticmethod
     def _state(row, key: str) -> dict[str, Any]:
         if row is None:
-            return {"key": key, "value": None, "version": 0, "deleted": True}
+            return {"key": key, "value": None, "version": 0, "deleted": True,
+                    "timestamp_ns": 0, "origin": "", "timestamp_legacy": False}
 
         return {
             "key": key,
@@ -89,6 +110,9 @@ class SQLiteStore:
             ),
             "version": row["version"],
             "deleted": bool(row["deleted"]),
+            "timestamp_ns": row["timestamp_ns"],
+            "origin": row["origin"],
+            "timestamp_legacy": bool(row["timestamp_legacy"]),
         }
 
     def read_state(self, table: str, key: str) -> dict[str, Any]:
@@ -134,23 +158,30 @@ class SQLiteStore:
                 raise RecordMissing
 
             version = state["version"] + 1
+            timestamp = max(time.time_ns(), state["timestamp_ns"] + 1)
+            if timestamp > MAX_TIMESTAMP:
+                raise ValueError("Timestamp exceeds SQLite integer range")
 
             db.execute(
                 """
-                INSERT INTO records(table_name, record_key, value_json, version, deleted)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO records(table_name, record_key, value_json, version, deleted,
+                                    timestamp_ns, origin, timestamp_legacy)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(table_name, record_key) DO UPDATE SET
-                    value_json=excluded.value_json, version=excluded.version, deleted=excluded.deleted
+                    value_json=excluded.value_json, version=excluded.version,
+                    deleted=excluded.deleted, timestamp_ns=excluded.timestamp_ns,
+                    origin=excluded.origin, timestamp_legacy=excluded.timestamp_legacy
             """,
-                (table, key, payload, version, int(deleted)),
+                (table, key, payload, version, int(deleted), timestamp, self.origin, 0),
             )
 
             cursor = db.execute(
                 """
-                INSERT INTO events(table_name, record_key, operation, value_json, version, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO events(table_name, record_key, operation, value_json, version, created_at,
+                                   timestamp_ns, origin, timestamp_legacy)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-                (table, key, operation, payload, version, time.time()),
+                (table, key, operation, payload, version, time.time(), timestamp, self.origin, 0),
             )
 
             sequence = cursor.lastrowid
@@ -163,6 +194,9 @@ class SQLiteStore:
             "value": None if deleted else value,
             "version": version,
             "deleted": deleted,
+            "timestamp_ns": timestamp,
+            "origin": self.origin,
+            "timestamp_legacy": False,
         }
 
     def read_events(self, after: int = 0, limit: int = 100, *, telemetry: bool = False) -> dict[str, Any]:
@@ -199,6 +233,9 @@ class SQLiteStore:
                 ),
                 "version": row["version"],
                 "deleted": row["operation"] == "DELETE",
+                "timestamp_ns": row["timestamp_ns"],
+                "origin": row["origin"],
+                "timestamp_legacy": bool(row["timestamp_legacy"]),
             }
             for row in rows
         ]
@@ -268,6 +305,8 @@ class SQLiteStore:
         if type(version) is not int or version < 1:
             raise ValueError("Invalid record version")
 
+        timestamp, origin, legacy = validate_timestamp(event)
+
         if operation not in {"CREATE", "UPDATE", "DELETE"}:
             raise ValueError("Invalid replication operation")
 
@@ -290,7 +329,8 @@ class SQLiteStore:
             return
 
         if version == state["version"]:
-            if state["value"] != value or state["deleted"] != deleted:
+            if (state["value"] != value or state["deleted"] != deleted
+                    or validate_timestamp(state) != (timestamp, origin, legacy)):
                 raise ValueError("Conflicting state for the same version")
 
             return
@@ -304,14 +344,16 @@ class SQLiteStore:
 
         db.execute(
             """
-            INSERT INTO records(table_name, record_key, value_json, version, deleted)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO records(table_name, record_key, value_json, version, deleted,
+                                    timestamp_ns, origin, timestamp_legacy)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(table_name, record_key) DO UPDATE SET
                 value_json=excluded.value_json,
                 version=excluded.version,
-                deleted=excluded.deleted
+                deleted=excluded.deleted, timestamp_ns=excluded.timestamp_ns,
+                    origin=excluded.origin, timestamp_legacy=excluded.timestamp_legacy
             """,
-            (table, key, payload, version, int(deleted)),
+            (table, key, payload, version, int(deleted), timestamp, origin, int(legacy)),
         )
 
 
@@ -322,6 +364,8 @@ class SQLiteStore:
 
         if type(version) is not int or version < 1:
             raise ValueError("Invalid repair version")
+
+        timestamp, origin, legacy = validate_timestamp(state)
 
         if type(deleted) is not bool or deleted != (value is None):
             raise ValueError("Invalid repair state")
@@ -340,7 +384,8 @@ class SQLiteStore:
                 return False
 
             if version == current["version"]:
-                if current["value"] != value or current["deleted"] != deleted:
+                if (current["value"] != value or current["deleted"] != deleted
+                        or validate_timestamp(current) != (timestamp, origin, legacy)):
                     raise ValueError("Conflicting state for the same version")
 
                 return False
@@ -351,12 +396,15 @@ class SQLiteStore:
 
             db.execute(
                 """
-                INSERT INTO records(table_name, record_key, value_json, version, deleted)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO records(table_name, record_key, value_json, version, deleted,
+                                    timestamp_ns, origin, timestamp_legacy)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(table_name, record_key) DO UPDATE SET
-                    value_json=excluded.value_json, version=excluded.version, deleted=excluded.deleted
+                    value_json=excluded.value_json, version=excluded.version,
+                    deleted=excluded.deleted, timestamp_ns=excluded.timestamp_ns,
+                    origin=excluded.origin, timestamp_legacy=excluded.timestamp_legacy
                 """,
-                (table, key, payload, version, int(deleted)),
+                (table, key, payload, version, int(deleted), timestamp, origin, int(legacy)),
             )
 
         return True

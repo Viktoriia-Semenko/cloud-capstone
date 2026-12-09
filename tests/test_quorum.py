@@ -29,6 +29,9 @@ def state(version, deleted=False):
         "value": None if deleted else {"n": version},
         "version": version,
         "deleted": deleted,
+        "timestamp_ns": version,
+        "origin": "shard-1" if version else "",
+        "timestamp_legacy": bool(version),
     }
 
 

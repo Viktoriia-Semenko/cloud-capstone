@@ -29,7 +29,7 @@ if REPLICA_ROLE not in {"leader", "follower"}:
 
 @lru_cache(maxsize=1)
 def store_for_path(path: str) -> SQLiteStore:
-    return SQLiteStore(path)
+    return SQLiteStore(path, origin=SHARD_ID)
 
 
 def get_store() -> SQLiteStore:
