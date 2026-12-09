@@ -8,6 +8,7 @@ from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
 from coordinator.quorum import QuorumConfig, read_quorum
 from observability.metrics import HttpMetrics, MetricsMiddleware
+from observability.cluster import CoordinatorCollector, registered_collector
 from observability.tracing import TraceMiddleware, traced_client
 
 
@@ -18,8 +19,9 @@ metrics = HttpMetrics("coordinator")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with metrics.serve():
-        yield
+    with registered_collector(metrics.registry, CoordinatorCollector(topology_ready)):
+        with metrics.serve():
+            yield
 
 
 app = FastAPI(

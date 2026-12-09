@@ -36,6 +36,12 @@ class HttpMetrics:
             "capstone_http_request_duration_seconds", "HTTP request duration in seconds",
             LABELS, buckets=BUCKETS, registry=self.registry,
         )
+        self.sli_duration = Histogram(
+            "capstone_sli_request_duration_seconds", "Eligible CRUD duration in seconds",
+            ("service", "outcome"), buckets=BUCKETS, registry=self.registry,
+        )
+        for outcome in ("non_server_error", "server_error"):
+            self.sli_duration.labels(service, outcome)
 
         data_routes = COORDINATOR_DATA if service == "coordinator" else SHARD_DATA
         for method, route in data_routes:
@@ -65,6 +71,9 @@ class HttpMetrics:
         self.duration.labels(*labels).observe(elapsed)
         if status_class == "5xx":
             self.errors.labels(*labels).inc()
+        if traffic == "crud" and (status_class in {"2xx", "5xx"} or status_code in {404, 409}):
+            outcome = "server_error" if status_class == "5xx" else "non_server_error"
+            self.sli_duration.labels(self.identity[0], outcome).observe(elapsed)
 
     @contextmanager
     def serve(self):

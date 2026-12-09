@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ class SQLiteStore:
                     operation TEXT NOT NULL CHECK(operation IN ('CREATE','UPDATE','DELETE')),
                     value_json TEXT,
                     version INTEGER NOT NULL CHECK(version > 0),
+                    created_at REAL,
                     UNIQUE(table_name, record_key, version)
                 );
                 CREATE TABLE IF NOT EXISTS replication_progress (
@@ -48,6 +50,11 @@ class SQLiteStore:
                 VALUES (1, 0);
             """
             )
+
+            # Existing M3 events have no trustworthy creation time; keep NULL.
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(events)")}
+            if "created_at" not in columns:
+                db.execute("ALTER TABLE events ADD COLUMN created_at REAL")
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
@@ -140,10 +147,10 @@ class SQLiteStore:
 
             cursor = db.execute(
                 """
-                INSERT INTO events(table_name, record_key, operation, value_json, version)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO events(table_name, record_key, operation, value_json, version, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
             """,
-                (table, key, operation, payload, version),
+                (table, key, operation, payload, version, time.time()),
             )
 
             sequence = cursor.lastrowid
@@ -158,12 +165,26 @@ class SQLiteStore:
             "deleted": deleted,
         }
 
-    def read_events(self, after: int = 0, limit: int = 100) -> dict[str, Any]:
+    def read_events(self, after: int = 0, limit: int = 100, *, telemetry: bool = False) -> dict[str, Any]:
         with closing(self._connect()) as db:
+            db.execute("BEGIN")  # One consistent snapshot for page and backlog.
             rows = db.execute(
                 "SELECT * FROM events WHERE sequence > ? ORDER BY sequence LIMIT ?",
                 (after, limit),
             ).fetchall()
+            next_offset = rows[-1]["sequence"] if rows else after
+            lag = None
+            if telemetry:
+                latest = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
+                pending = db.execute(
+                    "SELECT created_at FROM events WHERE sequence > ? ORDER BY sequence LIMIT 1",
+                    (next_offset,),
+                ).fetchone()
+                if latest >= next_offset:
+                    age = (0.0 if pending is None else
+                           None if pending["created_at"] is None else
+                           max(0.0, time.time() - pending["created_at"]))
+                    lag = {"events": latest - next_offset, "seconds": age}
 
         events = [
             {
@@ -182,10 +203,14 @@ class SQLiteStore:
             for row in rows
         ]
 
-        return {
-            "events": events,
-            "next_offset": events[-1]["sequence"] if events else after,
-        }
+        result = {"events": events, "next_offset": next_offset}
+        if telemetry:
+            result["lag"] = lag
+        return result
+
+    def live_record_count(self) -> int:
+        with closing(self._connect()) as db:
+            return db.execute("SELECT COUNT(*) FROM records WHERE deleted=0").fetchone()[0]
 
     def latest_sequence(self) -> int:
         with closing(self._connect()) as db:

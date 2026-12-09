@@ -1,5 +1,7 @@
 import asyncio
 import logging
+import math
+import time
 
 import httpx
 
@@ -27,14 +29,30 @@ class FollowerReplication:
         self.batch_size = batch_size
         self.startup_offset = store.replication_offset()
         self.last_error: str | None = None
+        self._lag_sample = None
         self.identity = {"shard_id": shard_id, "replica_id": replica_id}
 
     async def sync_once(self, client: httpx.AsyncClient) -> int:
+        # Invalidate on a failed or incomplete sync, but keep the previous sample
+        # while a normal poll is in progress.
+        try:
+            return await self._sync_once(client)
+        except Exception:
+            self._lag_sample = None
+            raise
+
+    def lag_snapshot(self, max_age: float = 5.0):
+        sample = self._lag_sample
+        if sample is None or time.monotonic() - sample[0] > max_age:
+            return None, None
+        return sample[1], sample[2]
+
+    async def _sync_once(self, client: httpx.AsyncClient) -> int:
         offset = await asyncio.to_thread(self.store.replication_offset)
 
         response = await client.get(
             f"{self.leader_url}/internal/replication/log",
-            params={"after": offset, "limit": self.batch_size},
+            params={"after": offset, "limit": self.batch_size, "telemetry": "true"},
         )
         response.raise_for_status()
 
@@ -49,6 +67,15 @@ class FollowerReplication:
         if events:
             await asyncio.to_thread(self.store.apply_events, events)
 
+        # The leader reports backlog after this page; publish only after durable apply.
+        lag = page.get("lag")
+        self._lag_sample = None
+        if isinstance(lag, dict):
+            count, seconds = lag.get("events"), lag.get("seconds")
+            if type(count) is int and count >= 0:
+                if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+                    seconds = None
+                self._lag_sample = (time.monotonic(), count, seconds)
         return len(events)
 
     async def run(self):

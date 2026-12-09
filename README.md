@@ -951,3 +951,45 @@ An invalid ID (`X-Trace-ID: invalid`) should return a newly generated ID. Logs
 can be inspected with `docker compose logs --since 1m --no-color`; routine
 replication polling produces frequent entries. Do not store sensitive values in
 trace headers. Trace IDs are not Prometheus labels.
+
+### M4 — Grafana dashboard (Task 1.3)
+
+Start/rebuild the existing stack (`docker compose up --build -d`). Grafana is provisioned
+from `monitoring/grafana/` and queries Prometheus internally. Open
+<http://127.0.0.1:3000/d/capstone-m4> (user `admin`, local demo password
+`capstone-local-demo`). Set `GRAFANA_ADMIN_PASSWORD` before the first start for a
+non-demo deployment; Grafana persists its initial credentials in `grafana-data`.
+Both Compose files bind Grafana to loopback only; use authorised tunnel/local access
+on EC2. Do not open port 3000 to the internet. Prometheus remains private on AWS.
+
+The dashboard includes request latency quantiles, throughput, error rate, expected vs
+reachable nodes, readiness, replica lag in events/seconds, and leader-only live record
+counts. The readiness gauge reflects the existing coordinator registration check or
+local SQLite accessibility; it does not prove live quorum availability. `up` is the
+scrape health signal. Record counts exclude tombstones, not the future M5 ownership
+filter. Counting records on each scrape is appropriate for this small lab, but adds
+SQLite read overhead; measure this with the final benchmark.
+
+The leader writes `created_at` for new log events and provides an optional `telemetry`
+field in replication log pages. The follower publishes backlog after the page is
+committed locally. The age is calculated on the leader (no cross-host clock
+subtraction), sampled at the last successful poll; it is not time since the poll.
+A failed poll or a sample older than 5 seconds produces NaN (unknown); a stopped
+follower has `up=0` and no fresh lag series. M3 events have NULL creation timestamps,
+so an old unapplied event can have known event count but unknown age. Existing
+records, offsets and event ordering are preserved. A healthy idle follower has zero lag.
+
+The 24-hour SLI panels use a separate eligible histogram: matched CRUD 2xx, semantic
+404/409 and 5xx; validation and other 4xx are excluded. Availability is non-5xx /
+eligible observations; latency is the <=0.5s bucket / eligible observations. These
+are observed server-side ratios, not external uptime; insufficient data yields NaN.
+Use request counts and scrape coverage alongside these ratios. Thresholds are initial
+99% objectives, not guarantees or benchmark results.
+
+Verify: generate CRUD traffic as above; open the dashboard and select Last 5 minutes.
+Expect seven reachable targets, two leader record-count series, four follower lag
+series, and zero lag when caught up. Stop one follower (`docker compose stop
+shard-1-follower-1`); its expected target remains visible with `up=0` and lag unknown.
+Start it again (`docker compose start shard-1-follower-1`) and confirm recovery. With
+R=3, reads for that replica set may return 503 during the outage; do not treat that as
+an observability failure. Alerts and alert delivery are the next task (M4 1.4).

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from coordinator.quorum import ReplicaState
 from observability.metrics import HttpMetrics, MetricsMiddleware
+from observability.cluster import ShardCollector, registered_collector
 from observability.tracing import TraceMiddleware, traced_client, log_event
 from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
@@ -87,8 +88,9 @@ async def lifespan(app: FastAPI):
     app.state.replication = replication
 
     try:
-        with metrics.serve():
-            yield
+        with registered_collector(metrics.registry, ShardCollector(get_store(), REPLICA_ROLE, replication)):
+            with metrics.serve():
+                yield
     finally:
         if worker is not None:
             worker.cancel()
@@ -224,8 +226,9 @@ async def delete_record(table: str, key: str):
 def replication_log(
     after: int = Query(0, ge=0, le=2**63 - 1),
     limit: int = Query(100, ge=1, le=1000),
+    telemetry: bool = False,
 ):
-    return get_store().read_events(after, limit)
+    return get_store().read_events(after, limit, telemetry=telemetry)
 
 
 @app.get("/internal/replication/status")
