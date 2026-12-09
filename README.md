@@ -1072,3 +1072,40 @@ remove volumes). Create, update and read a fresh record through the coordinator:
 the two quorum read responses should report increasing version and timestamp
 headers. The tests also verify clock regression, concurrent writes, legacy migration,
 follower replay, read repair, and invalid metadata rejection.
+
+### Last-Write-Wins (LWW)
+
+Read quorum selection, follower read repair and replication apply use the
+same `(timestamp_ns, origin)` lexicographic order (ADR-015). The per-key
+integer version is retained as metadata; the replication sequence remains the
+contiguous durable log offset. Missing state sorts before committed versions.
+Equal timestamp/origin with different record metadata or payload is rejected
+as corruption (HTTP 502 on quorum reads; HTTP 409 on the repair endpoint).
+Tombstones participate in the same comparison, so stale replay cannot restore
+an older value. A legitimate newer CREATE can supersede a tombstone.
+
+The follower commits a SHA-256 receipt for each newly consumed sequence in the
+same transaction as its record and offset. Repeating that sequence with the
+same event is idempotent; a changed event is rejected even after restart.
+Older offsets from before this upgrade have no reconstructable receipts; they
+are never reapplied, and a conflict with the current version identity is still
+rejected. Receipts are retained for this teaching implementation; production
+retention/compaction would need a separate policy.
+
+Read repair remains follower-only: an unexpected newer follower state may win
+a quorum read, but the coordinator does not overwrite the leader outside its
+ordered write path. M5 will need a controlled import/migration mechanism.
+LWW is not causal ordering, multi-leader consensus, or a substitute for clock
+synchronisation. All replicas must run the same version of the code.
+
+Run the deterministic conflict tests and the complete regression suite:
+
+```sh
+python -m pytest -q tests/test_lww.py
+python -m pytest -q
+```
+
+The tests cover cross-origin ties, higher counters with older timestamps,
+read repair, corrupted equal identities, transactional offset rollback,
+receipt persistence, and tombstone replay. They use isolated SQLite databases
+and mocked quorum HTTP requests; they do not modify the running cluster.
