@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY coordinator/ ./coordinator/
 COPY shard/ ./shard/
+COPY observability/ ./observability/
 
 EXPOSE 8000
 

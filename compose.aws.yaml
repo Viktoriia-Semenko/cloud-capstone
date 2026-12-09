@@ -1,7 +1,7 @@
 services:
   coordinator:
     build: .
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command:
       - python
       - -m
@@ -12,6 +12,7 @@ services:
       - --port
       - "8000"
     environment:
+      METRICS_PORT: "9100"
       EXPECTED_SHARDS: shard-1,shard-2
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       READ_QUORUM: "${READ_QUORUM:-3}"
@@ -30,7 +31,7 @@ services:
       start_period: 5s
 
   shard-1:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command:
       - python
       - -m
@@ -41,6 +42,7 @@ services:
       - --port
       - "8001"
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-leader
@@ -57,7 +59,7 @@ services:
         condition: service_healthy
 
   shard-2:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command:
       - python
       - -m
@@ -68,6 +70,7 @@ services:
       - --port
       - "8002"
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-leader
@@ -85,9 +88,10 @@ services:
 
 
   shard-1-follower-1:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-1
@@ -104,9 +108,10 @@ services:
         condition: service_healthy
 
   shard-1-follower-2:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-follower-2
@@ -123,9 +128,10 @@ services:
         condition: service_healthy
 
   shard-2-follower-1:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-1
@@ -142,9 +148,10 @@ services:
         condition: service_healthy
 
   shard-2-follower-2:
-    image: cloud-capstone:m3
+    image: cloud-capstone:m4
     command: ["python", "-m", "uvicorn", "shard.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
+      METRICS_PORT: "9100"
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-follower-2
@@ -160,7 +167,20 @@ services:
       coordinator:
         condition: service_healthy
 
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=256MB
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    restart: unless-stopped
+
 volumes:
+  prometheus-data:
   shard-1-data:
   shard-2-data:
   shard-1-follower-1-data:

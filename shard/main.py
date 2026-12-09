@@ -9,6 +9,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from coordinator.quorum import ReplicaState
+from observability.metrics import HttpMetrics, MetricsMiddleware
 from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
 from shard.write_quorum import wait_for_write_quorum, write_settings
@@ -17,6 +18,8 @@ from shard.write_quorum import wait_for_write_quorum, write_settings
 SHARD_ID = os.getenv("SHARD_ID", "shard-1")
 REPLICA_ID = os.getenv("REPLICA_ID", f"{SHARD_ID}-leader")
 REPLICA_ROLE = os.getenv("REPLICA_ROLE", "leader")
+
+metrics = HttpMetrics("shard", SHARD_ID, REPLICA_ID)
 
 if REPLICA_ROLE not in {"leader", "follower"}:
     raise ValueError("REPLICA_ROLE must be leader or follower")
@@ -82,7 +85,8 @@ async def lifespan(app: FastAPI):
     app.state.replication = replication
 
     try:
-        yield
+        with metrics.serve():
+            yield
     finally:
         if worker is not None:
             worker.cancel()
@@ -97,6 +101,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(MetricsMiddleware, metrics=metrics)
 
 
 class RecordCreate(BaseModel):

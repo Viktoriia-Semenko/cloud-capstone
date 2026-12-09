@@ -824,3 +824,89 @@ python3 benchmark/summarise-m3.py --runs "$RUN_W1" "$RUN_W2" "$RUN_W3" > docs/m3
 ```
 
 Inspect the comparison and add an interpretation based on the measured results. Retain the original output and configuration files. Delete the disposable benchmark stack after testing. Local Docker volumes are not protection against EC2 replacement. Merkle anti-entropy was not implemented because it is optional.
+
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+------------------------------------------------------------------------------------------------------------------------
+
+# Milestone 4 — Monitoring and handling failures
+
+## Task 1.1 — HTTP metrics collection
+
+The coordinator and each of the six replicas expose Prometheus metrics on an
+internal HTTP listener (`METRICS_PORT=9100`). The public coordinator API does not
+serve metrics. Both Compose configurations run Prometheus with a five-second
+scrape interval and seven static targets; the local configuration publishes the
+Prometheus UI on loopback only, while the AWS configuration has no published
+monitoring ports. Metrics history is stored in a named volume (seven days or
+256 MB of retained blocks, whichever limit is reached first).
+
+- `capstone_http_requests_total`: completed requests, including client errors.
+- `capstone_http_server_errors_total`: requests returning 5xx.
+- `capstone_http_request_duration_seconds`: histogram of elapsed time in seconds,
+  including boundaries at 0.25, 0.5 and 1 second.
+
+Labels use service, configured shard/replica IDs, route template, HTTP method,
+traffic category and status class. Raw URLs, keys and payloads are never labels.
+The `crud` category covers record operations (including EXISTS and shard state
+reads for quorum); health, table registration, administration, log polling and
+read repair are separate. The coordinator is the client-facing SLI; replica
+metrics describe internal traffic and must not be added to client throughput.
+
+### Local verification
+
+```bash
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+docker compose config --quiet
+docker compose up --build -d
+docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+curl -fsS http://localhost:8080/ready
+```
+
+Wait for readiness and open `http://127.0.0.1:9090/targets`. All seven targets
+should be UP. Generate traffic using a unique table (no existing data is changed):
+
+```bash
+TABLE="m4_metrics_$(date +%s)"
+curl -fsS -X POST http://localhost:8080/tables \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"$TABLE\",\"partition_key\":\"id\"}"
+
+sleep 10
+curl -fsS -X POST "http://localhost:8080/tables/$TABLE/records" \
+  -H 'Content-Type: application/json' -d '{"key":"demo","value":{"n":1}}'
+for i in $(seq 1 20); do
+  curl -fsS "http://localhost:8080/tables/$TABLE/records/demo" >/dev/null
+done
+
+curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:8080/tables/$TABLE/records/missing"
+sleep 10
+```
+
+In the Prometheus query UI, run the following expressions (the one-minute window
+means traffic will eventually age out). Replace `0.99` with `0.50` or `0.95` for
+p50/p95. Histogram estimates are in seconds; multiply by 1000 for milliseconds.
+
+```promql
+histogram_quantile(0.99, sum by (service, le) (rate(capstone_http_request_duration_seconds_bucket{traffic="crud"}[1m])))
+sum by (service) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
+sum by (service) (rate(capstone_http_server_errors_total{traffic="crud"}[1m])) / sum by (service) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
+sum by (service, status_class) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
+up{job=~"capstone-.*"}
+```
+
+For per-replica diagnosis add `shard_id, replica_id` to the relevant grouping.
+A zero denominator indicates no eligible traffic: the ratio/percentile is
+undefined, not an achieved SLO. Static target inventory preserves `up=0` for
+unavailable nodes. Replication lag, record counts, readiness telemetry, Grafana,
+alert rules and JSON trace correlation are implemented in subsequent steps.
+
+The metrics listener is enabled by Compose; direct Python runs can opt in via
+`METRICS_PORT`. The implementation assumes one Uvicorn process per container,
+consistent with the existing deployment. AWS verification is still required.

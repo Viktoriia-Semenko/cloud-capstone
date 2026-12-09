@@ -1,4 +1,5 @@
 import os
+from contextlib import asynccontextmanager
 import httpx
 from typing import Any, Literal
 
@@ -6,15 +7,27 @@ from fastapi import FastAPI, HTTPException, status, Response
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
 from coordinator.quorum import QuorumConfig, read_quorum
+from observability.metrics import HttpMetrics, MetricsMiddleware
 
 
 QUORUM = QuorumConfig.from_env()
+
+metrics = HttpMetrics("coordinator")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    with metrics.serve():
+        yield
+
 
 app = FastAPI(
     title="Cloud Capstone Coordinator",
     description="Coordinator for the sharded key-value store",
     version="1.0.0",
+    lifespan=lifespan,
 )
+app.add_middleware(MetricsMiddleware, metrics=metrics)
 
 tables = {}
 records = {}
