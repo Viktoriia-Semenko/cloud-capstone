@@ -993,3 +993,54 @@ shard-1-follower-1`); its expected target remains visible with `up=0` and lag un
 Start it again (`docker compose start shard-1-follower-1`) and confirm recovery. With
 R=3, reads for that replica set may return 503 during the outage; do not treat that as
 an observability failure. Alerts and alert delivery are the next task (M4 1.4).
+
+### Alerts and Alertmanager (Task 1.4)
+
+Prometheus evaluates `monitoring/rules/alerts.yml` every five seconds and sends
+firing and resolved alerts to Alertmanager. Both Compose configurations include
+Alertmanager; its UI/API are bound to host loopback port 9093. The `local` receiver
+has no external notification integration (optional M4 operational automation is
+not implemented here). View active alerts in Alertmanager, and pending/firing
+rules in Prometheus. Resolved alerts disappear from the active Alertmanager list.
+
+| Alert | Condition | Hold time |
+| --- | --- | --- |
+| NodeDown | Expected static target `up == 0` | 15 s |
+| HighLatency | Per-node CRUD p99 > 0.5 s with >= 20 estimated observations in 1 min; target reachable | 30 s |
+| ReplicationLag | Reachable follower, valid telemetry, oldest pending event > 5 s | 15 s |
+| ReplicationTelemetryMissing | Expected follower is down or lacks valid telemetry | 15 s |
+
+Thresholds follow ADR-013; low sample counts suppress high-latency alerts. Lag
+alerts require valid telemetry, and a down follower also raises the missing-data
+alert rather than reporting zero lag. Static expected targets are retained even
+when a container stops; M5 must maintain the inventory during scaling.
+
+```bash
+docker compose up -d
+docker compose restart prometheus
+docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
+docker compose exec -T -w /etc/prometheus/rules prometheus promtool test rules alerts.test.yml
+docker compose exec -T alertmanager amtool check-config /etc/alertmanager/alertmanager.yml
+```
+
+Open `http://127.0.0.1:9090/alerts` and `http://127.0.0.1:9093`. From a healthy
+baseline, record UTC time, stop one follower, observe pending and firing, then
+start the follower and record when the alert resolves:
+
+```bash
+date -u +%FT%TZ
+docker compose stop shard-1-follower-1
+
+curl -fsS http://127.0.0.1:9090/api/v1/alerts
+curl -fsS http://127.0.0.1:9093/api/v2/alerts
+date -u +%FT%TZ
+docker compose start shard-1-follower-1
+```
+
+Detection depends on scrape/evaluation intervals, timeouts and notification
+scheduling; 15 seconds is the rule hold time, not an end-to-end guarantee.
+The promtool tests use synthetic metric samples for sustained high latency, low
+volume, healthy latency, idle traffic, valid lag, invalid/missing telemetry and
+node failure/recovery. Actual high-latency and sustained-lag measurements under
+load are separate from those deterministic rule tests; no synthetic metrics are
+injected into the running application.

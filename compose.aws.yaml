@@ -179,9 +179,23 @@ services:
       - --storage.tsdb.retention.size=256MB
     volumes:
       - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/rules:/etc/prometheus/rules:ro
       - prometheus-data:/prometheus
     restart: unless-stopped
 
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --cluster.listen-address=
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager-data:/alertmanager
+    ports:
+      - "127.0.0.1:9093:9093"
+    restart: unless-stopped
 
   grafana:
     image: grafana/grafana:12.1.0
@@ -201,6 +215,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  alertmanager-data:
   grafana-data:
   prometheus-data:
   shard-1-data:

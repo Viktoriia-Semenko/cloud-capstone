@@ -1,0 +1,42 @@
+groups:
+  - name: capstone-m4
+    rules:
+      - alert: NodeDown
+        expr: up{job=~"capstone-.*"} == 0
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected node {{ $labels.node }} is unreachable"
+      - alert: HighLatency
+        expr: |
+          (histogram_quantile(0.99, sum by (job, instance, node, service, le) (rate(capstone_http_request_duration_seconds_bucket{traffic="crud"}[1m]))) > 0.5)
+          and on (job, instance, node, service)
+          (sum by (job, instance, node, service) (increase(capstone_http_request_duration_seconds_count{traffic="crud"}[1m])) >= 20)
+          and on (job, instance, node) (up{job=~"capstone-.*"} == 1)
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "CRUD p99 above 500 ms on {{ $labels.node }}"
+      - alert: ReplicationLag
+        expr: |
+          (capstone_replication_lag_seconds{role="follower"} > 5)
+          and on (job, instance, node) (capstone_replication_telemetry_valid{role="follower"} == 1)
+          and on (job, instance, node) (up{job="capstone-shards",role="follower"} == 1)
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Oldest unapplied event exceeds 5 seconds on {{ $labels.node }}"
+      - alert: ReplicationTelemetryMissing
+        expr: |
+          up{job="capstone-shards",role="follower"}
+          unless on (job, instance, node)
+          ((capstone_replication_telemetry_valid{role="follower"} == 1)
+          and on (job, instance, node) (up{job="capstone-shards",role="follower"} == 1))
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replication telemetry unavailable for {{ $labels.node }}"

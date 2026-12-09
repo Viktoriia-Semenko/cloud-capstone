@@ -1,0 +1,194 @@
+rule_files:
+- alerts.yml
+evaluation_interval: 5s
+tests:
+- name: node down pending, firing and recovered; stale lag must not fire
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1 0 0 0 0 1 1
+  - series: capstone_replication_telemetry_valid{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1+0x6
+  - series: capstone_replication_lag_seconds{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 0 9 9 9 9 0 0
+  alert_rule_test:
+  - alertname: NodeDown
+    exp_alerts: []
+    eval_time: 15s
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: []
+    eval_time: 15s
+  - alertname: NodeDown
+    exp_alerts:
+    - exp_labels:
+        job: capstone-shards
+        instance: shard-1-follower-1:9100
+        node: shard-1-follower-1
+        logical_shard: shard-1
+        role: follower
+        severity: critical
+      exp_annotations:
+        summary: Expected node shard-1-follower-1 is unreachable
+    eval_time: 20s
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: &id001
+    - exp_labels:
+        job: capstone-shards
+        instance: shard-1-follower-1:9100
+        node: shard-1-follower-1
+        logical_shard: shard-1
+        role: follower
+        severity: warning
+      exp_annotations:
+        summary: Replication telemetry unavailable for shard-1-follower-1
+    eval_time: 20s
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 20s
+  - alertname: NodeDown
+    exp_alerts: []
+    eval_time: 30s
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: []
+    eval_time: 30s
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 30s
+- name: valid lag exceeds threshold then clears
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1+0x6
+  - series: capstone_replication_telemetry_valid{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1+0x6
+  - series: capstone_replication_lag_seconds{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 0 6 7 8 9 0 0
+  alert_rule_test:
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 15s
+  - alertname: ReplicationLag
+    exp_alerts:
+    - exp_labels:
+        job: capstone-shards
+        instance: shard-1-follower-1:9100
+        node: shard-1-follower-1
+        logical_shard: shard-1
+        role: follower
+        severity: warning
+      exp_annotations:
+        summary: Oldest unapplied event exceeds 5 seconds on shard-1-follower-1
+    eval_time: 20s
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: []
+    eval_time: 20s
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 30s
+- name: reachable follower with missing metric
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1+0x8
+  alert_rule_test:
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: *id001
+    eval_time: 20s
+  - alertname: NodeDown
+    exp_alerts: []
+    eval_time: 20s
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 20s
+- name: reachable follower with invalid telemetry
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 1+0x8
+  - series: capstone_replication_telemetry_valid{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 0+0x8
+  - series: capstone_replication_lag_seconds{job="capstone-shards",instance="shard-1-follower-1:9100",node="shard-1-follower-1",logical_shard="shard-1",role="follower"}
+    values: 9+0x8
+  alert_rule_test:
+  - alertname: ReplicationTelemetryMissing
+    exp_alerts: *id001
+    eval_time: 20s
+  - alertname: ReplicationLag
+    exp_alerts: []
+    eval_time: 20s
+- name: sustained high latency
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-coordinator",instance="coordinator:9100",node="coordinator"}
+    values: 1+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="0.5"}
+    values: 0+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="1"}
+    values: 0+5x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="+Inf"}
+    values: 0+5x24
+  - series: capstone_http_request_duration_seconds_count{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud"}
+    values: 0+5x24
+  alert_rule_test:
+  - alertname: HighLatency
+    exp_alerts:
+    - exp_labels:
+        job: capstone-coordinator
+        instance: coordinator:9100
+        node: coordinator
+        service: coordinator
+        severity: warning
+      exp_annotations:
+        summary: CRUD p99 above 500 ms on coordinator
+    eval_time: 90s
+- name: low volume slow requests
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-coordinator",instance="coordinator:9100",node="coordinator"}
+    values: 1+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="0.5"}
+    values: 0+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="1"}
+    values: 0+1x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="+Inf"}
+    values: 0+1x24
+  - series: capstone_http_request_duration_seconds_count{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud"}
+    values: 0+1x24
+  alert_rule_test:
+  - alertname: HighLatency
+    exp_alerts: []
+    eval_time: 90s
+- name: healthy latency
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-coordinator",instance="coordinator:9100",node="coordinator"}
+    values: 1+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="0.5"}
+    values: 0+5x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="1"}
+    values: 0+5x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="+Inf"}
+    values: 0+5x24
+  - series: capstone_http_request_duration_seconds_count{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud"}
+    values: 0+5x24
+  alert_rule_test:
+  - alertname: HighLatency
+    exp_alerts: []
+    eval_time: 90s
+- name: no traffic
+  interval: 5s
+  input_series:
+  - series: up{job="capstone-coordinator",instance="coordinator:9100",node="coordinator"}
+    values: 1+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="0.5"}
+    values: 0+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="1"}
+    values: 0+0x24
+  - series: capstone_http_request_duration_seconds_bucket{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud",le="+Inf"}
+    values: 0+0x24
+  - series: capstone_http_request_duration_seconds_count{job="capstone-coordinator",instance="coordinator:9100",node="coordinator",service="coordinator",traffic="crud"}
+    values: 0+0x24
+  alert_rule_test:
+  - alertname: HighLatency
+    exp_alerts: []
+    eval_time: 90s

@@ -8,7 +8,7 @@
   ],
   "timezone": "browser",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "editable": false,
   "refresh": "5s",
   "time": {
@@ -53,14 +53,60 @@
           },
           "instant": true,
           "range": false
+        },
+        {
+          "refId": "C",
+          "expr": "count(up{job=~\"capstone-.*\"} == 0) or (0 * count(up{job=~\"capstone-.*\"}))",
+          "legendFormat": "Unavailable",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "capstone-prometheus"
+          },
+          "instant": true,
+          "range": false
         }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "Unknown"
+          "noValue": "Unknown",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
         },
-        "overrides": []
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Unavailable"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "thresholds"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
       },
       "options": {
         "reduceOptions": {
@@ -123,7 +169,9 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0,
+          "max": 1
         },
         "overrides": []
       },
@@ -301,7 +349,9 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0,
+          "max": 1
         },
         "overrides": []
       },
@@ -353,7 +403,8 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -405,7 +456,8 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -457,7 +509,8 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -509,7 +562,9 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0,
+          "max": 1
         },
         "overrides": []
       },
@@ -561,7 +616,8 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
@@ -729,7 +785,11 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "Unknown"
+          "noValue": "Unknown",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
         },
         "overrides": []
       },
@@ -783,7 +843,9 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0,
+          "max": 1
         },
         "overrides": []
       },
@@ -887,7 +949,8 @@
             "lineWidth": 1,
             "fillOpacity": 10,
             "showPoints": "auto"
-          }
+          },
+          "min": 0
         },
         "overrides": []
       },
