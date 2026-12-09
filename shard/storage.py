@@ -19,6 +19,10 @@ class RecordMissing(Exception):
     pass
 
 
+class StaleGeneration(Exception):
+    pass
+
+
 class SQLiteStore:
     def __init__(self, path: str, origin: str = "shard-1"):
         if not valid_origin(origin):
@@ -53,6 +57,13 @@ class SQLiteStore:
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     last_offset INTEGER NOT NULL CHECK(last_offset >= 0)
                 );
+                CREATE TABLE IF NOT EXISTS write_fence (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    generation INTEGER NOT NULL,
+                    job_id TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO write_fence VALUES (1, 1, '');
+                CREATE TABLE IF NOT EXISTS cancelled_fences (job_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS applied_event_receipts (
                     sequence INTEGER PRIMARY KEY,
                     digest TEXT NOT NULL
@@ -208,12 +219,40 @@ class SQLiteStore:
 
         return self._state(row, key)
 
+    def fence_generation(self, source: int, job_id: str, *, rollback: bool = False):
+        """CAS fence in the same SQLite write lock as client mutations."""
+        with self._transaction() as db:
+            generation, owner = db.execute("SELECT generation, job_id FROM write_fence WHERE id=1").fetchone()
+            if rollback:
+                if generation == source:
+                    db.execute("INSERT OR IGNORE INTO cancelled_fences VALUES (?)", (job_id,))
+                    return generation
+                if generation != source + 1 or owner != job_id:
+                    raise StaleGeneration
+                db.execute("INSERT OR IGNORE INTO cancelled_fences VALUES (?)", (job_id,))
+                target, owner = source, ""
+            else:
+                if db.execute("SELECT 1 FROM cancelled_fences WHERE job_id=?", (job_id,)).fetchone():
+                    raise StaleGeneration
+                if generation == source + 1 and owner == job_id:
+                    return generation
+                if generation != source:
+                    raise StaleGeneration
+                target, owner = source + 1, job_id
+            db.execute("UPDATE write_fence SET generation=?, job_id=? WHERE id=1", (target, owner))
+            return target
+
+    def write_generation(self):
+        with closing(self._connect()) as db:
+            return db.execute("SELECT generation FROM write_fence WHERE id=1").fetchone()[0]
+
     def mutate(
         self,
         table: str,
         key: str,
         operation: str,
         value: dict[str, Any] | None = None,
+        generation: int | None = None,
     ):
         if operation not in {"CREATE", "UPDATE", "DELETE"}:
             raise ValueError("Unknown operation")
@@ -227,6 +266,8 @@ class SQLiteStore:
         )
 
         with self._transaction() as db:
+            if generation is not None and generation != db.execute("SELECT generation FROM write_fence WHERE id=1").fetchone()[0]:
+                raise StaleGeneration
             row = db.execute(
                 "SELECT * FROM records WHERE table_name=? AND record_key=?",
                 (table, key),

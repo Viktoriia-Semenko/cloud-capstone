@@ -134,3 +134,16 @@ def test_dashboard_contains_required_queries_and_unique_ids():
                  'capstone_shard_live_records{role="leader"}', 'capstone_node_ready', 'le="0.5"', '[24h]'):
         assert term in expressions
     assert all(t['datasource']['uid'] == 'capstone-prometheus' for p in panels for t in p['targets'])
+
+
+def test_owned_distribution_sample_and_missing_values():
+    registry = CollectorRegistry()
+    collector = CoordinatorCollector(lambda: True, lambda: ({'shard-1': 2, 'shard-3': 0}, 4, 3.5))
+    with registered_collector(registry, collector):
+        assert registry.get_sample_value('capstone_shard_owned_live_records', {'logical_shard': 'shard-1'}) == 2
+        assert registry.get_sample_value('capstone_shard_owned_live_records', {'logical_shard': 'shard-3'}) == 0
+        assert registry.get_sample_value('capstone_shard_owned_live_records', {'logical_shard': 'shard-2'}) is None
+        assert registry.get_sample_value('capstone_distribution_generation') == 4
+        assert registry.get_sample_value('capstone_distribution_sample_age_seconds') == 3.5
+    with registered_collector(registry, CoordinatorCollector(lambda: True, lambda: None)):
+        assert registry.get_sample_value('capstone_distribution_generation') is None

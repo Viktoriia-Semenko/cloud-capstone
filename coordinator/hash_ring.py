@@ -67,3 +67,14 @@ class ConsistentHashRing:
     def clear(self) -> None:
         self._ring.clear()
         self._shards.clear()
+
+    def replace(self, candidate: "ConsistentHashRing") -> None:
+        if candidate.virtual_nodes != self.virtual_nodes:
+            raise ValueError("Virtual node counts must match")
+        self._ring = list(candidate._ring)
+        self._shards = set(candidate._shards)
+
+    def snapshot(self) -> "ConsistentHashRing":
+        copy = ConsistentHashRing(self.virtual_nodes)
+        copy.replace(self)
+        return copy

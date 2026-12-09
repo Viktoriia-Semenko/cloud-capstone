@@ -18,16 +18,6 @@ scrape_configs:
         labels:
           node: coordinator
   - job_name: capstone-shards
-    static_configs:
-      - targets: [shard-1:9100]
-        labels: {node: shard-1, logical_shard: shard-1, role: leader}
-      - targets: [shard-1-follower-1:9100]
-        labels: {node: shard-1-follower-1, logical_shard: shard-1, role: follower}
-      - targets: [shard-1-follower-2:9100]
-        labels: {node: shard-1-follower-2, logical_shard: shard-1, role: follower}
-      - targets: [shard-2:9100]
-        labels: {node: shard-2, logical_shard: shard-2, role: leader}
-      - targets: [shard-2-follower-1:9100]
-        labels: {node: shard-2-follower-1, logical_shard: shard-2, role: follower}
-      - targets: [shard-2-follower-2:9100]
-        labels: {node: shard-2-follower-2, logical_shard: shard-2, role: follower}
+    http_sd_configs:
+      - url: http://coordinator:8000/internal/monitoring/targets
+        refresh_interval: 5s

@@ -1,7 +1,7 @@
 {
   "uid": "capstone-m4",
   "title": "Cloud Capstone — M4 Observability",
-  "description": "HTTP SLIs, expected inventory, replication lag and authoritative record distribution. Server-side only.",
+  "description": "HTTP SLIs, expected inventory, replication lag and physical record counts; use the M5 distribution endpoint for logical ownership. Server-side only.",
   "tags": [
     "capstone",
     "m4"
@@ -581,8 +581,8 @@
     },
     {
       "id": 10,
-      "title": "Live records per logical shard",
-      "description": "Leader only; excludes deleted records and duplicate followers. M5 will add ownership semantics for migrations.",
+      "title": "Physical live copies per active shard",
+      "description": "Leader only; excludes tombstones and followers but includes retained non-owner copies. Use /shards/distribution for authoritative logical counts.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -932,6 +932,59 @@
           "refId": "A",
           "expr": "sum(increase(capstone_sli_request_duration_seconds_count{service=\"coordinator\"}[1m]))",
           "legendFormat": "Eligible observations",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "capstone-prometheus"
+          },
+          "instant": false,
+          "range": true
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "Unknown",
+          "custom": {
+            "spanNulls": false,
+            "lineWidth": 1,
+            "fillOpacity": 10,
+            "showPoints": "auto"
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": []
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      }
+    },
+    {
+      "id": 17,
+      "title": "Logical live keys per active shard",
+      "description": "Sampled by coordinator (non-atomic scan; excludes tombstones and non-owner copies). No data when sampling disabled, stale, or generation changed.",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "capstone-prometheus"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 64,
+        "w": 24,
+        "h": 8
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "capstone_shard_owned_live_records",
+          "legendFormat": "{{logical_shard}}",
           "datasource": {
             "type": "prometheus",
             "uid": "capstone-prometheus"

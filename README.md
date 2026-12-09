@@ -1337,3 +1337,88 @@ replay target, destination-ahead conflict checks, final fencing and atomic ring
 activation are the next step (10c.2). The token is a local shared secret, not
 full internal API authentication; do not expose internal ports or publish it.
 AWS integration is not implemented by this patch.
+
+### M5 — final replay, atomic cutover and scale-in (Steps 10c.2 / 10d)
+
+**Local Compose only at this stage.** Keep the existing data volumes and export
+one non-empty `MIGRATION_TOKEN` for the coordinator and all leaders. Rebuild all
+application containers together; do not mix versions. The normal client write
+API is unchanged, but coordinator-to-leader writes carry the token and current
+ring generation. A durable SQLite generation fence serializes with the local
+mutation transaction, including a request that timed out at the coordinator.
+Only one coordinator process is supported. A stale generation is rejected;
+internal writes with a configured migration token require that secret.
+
+A seed copy remains `prepared` until the operator calls
+`POST /shards/migrations/{id}/finalize` with `X-Migration-Token`. The coordinator
+closes its write gate (new writes get 503/Retry-After), drains in-flight writes,
+and advances each participating leader's generation fence atomically in SQLite.
+Reads continue on the old ring. The worker captures final log watermarks,
+replays remaining events, compares each changed-owner record/tombstone against
+all three destination replicas, and checks candidate readiness. Only then does
+it atomically commit the generation in SQLite and publish the new routing ring.
+The finalization deadline is 120 seconds; `write_fence_ms_before_commit` measures
+elapsed gate time to just before the final durable commit (not end-to-end client
+latency). No claim of zero write interruption. The verification scan adds work
+under the fence and is intentionally conservative for a small teaching cluster.
+
+Scale-in uses the same start endpoint with `{"shard_id":"shard-3","action":"remove"}`.
+It migrates the departing group's owned records/tombstones, leaving at least
+shard-1 and shard-2. Only after the migration is `committed` and shard-3 is absent
+from `active_shards` may its containers be stopped. Retain its volumes: old
+copies are not removed, and a later add reconciles them under LWW. The replica
+registry can retain nine known identities even with only six active replicas.
+If a new or restored shard has an incompatible persisted generation, cutover
+fails closed; do not reset an authoritative volume. There is no automatic
+physical cleanup, online disk replacement or multi-coordinator consensus.
+
+If a coordinator restarts after Step 10c.1 with a prepared job, that job is marked
+`aborted`; repeat the seed copy using a fresh migration ID. If a finalizing job
+fails or is interrupted, the source generation remains authoritative. The worker
+attempts to roll back all fences; `fences_restored: true` confirms recovery. If
+not restored, bring all participating groups up, then call
+`POST /shards/migrations/{id}/recover` with the same token. Only retry a migration
+after recovery. Cancelled fence IDs prevent delayed requests from re-fencing
+leaders. A committed job cannot be recovered/rolled back using that endpoint.
+
+Run the full demonstration (starts with two active groups, all nine replicas up,
+R=3, no concurrent external clients; creates a fresh demo table):
+
+```bash
+python -m pytest tests/test_migration_cutover.py -v
+# after commit and with MIGRATION_TOKEN exported:
+BUILD_REVISION="$(git rev-parse HEAD)" WRITE_QUORUM=1 READ_QUORUM=3 \
+  docker compose --profile scale up --build -d --force-recreate
+docker compose exec -T coordinator python - < scripts/demo_m5_rebalance.py
+```
+
+The script checks all demo keys and their quorum owner before/after each cutover,
+updates/deletes/creates moving keys after seed preparation, writes to shard-3
+after activation, repeats the reverse migration, and prints actual logical and
+physical distributions. It expects two generations to be committed. A failed
+script does not stop or erase storage; inspect `/shards/topology` before retrying.
+After the full successful cycle:
+
+```bash
+docker compose --profile scale stop shard-3 shard-3-follower-1 shard-3-follower-2
+curl -fsS http://localhost:8080/shards/topology | python -m json.tool
+```
+
+`GET /shards/distribution?table=...` (token required) scans active leaders and
+counts only live keys owned under the current ring, with tombstones and physical
+copies separately. It is a non-atomic scan; quiesce external writes for exact
+comparisons. Prometheus HTTP service discovery refreshes the active expected
+replica targets every 5 seconds, including unavailable active nodes so NodeDown
+still works. Pending groups are checked by the candidate endpoint, not alerted
+as active targets. Local Compose enables a coordinator distribution sample every
+30 seconds via `DISTRIBUTION_SAMPLE_INTERVAL`; use 0 to disable for benchmarks.
+It scans full active leaders (including old tables) and skips active migrations.
+The Grafana logical distribution panel uses `capstone_shard_owned_live_records`;
+missing or expired samples and samples from an older generation are omitted.
+The physical copies panel deliberately includes retained non-owner copies. The
+sampling overhead and write fence cost should be considered in benchmarks.
+
+The shared token and fixed Compose identities are demonstration controls, not a
+complete authenticated data plane. AWS scale profile, provisioning and security
+integration remain future work. Existing AWS two-shard mode is not enabled for
+migration by this patch.

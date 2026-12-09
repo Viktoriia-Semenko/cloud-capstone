@@ -1,8 +1,10 @@
 """Online seed copy and bounded log replay; never publishes a new ring."""
 import asyncio
+from urllib.parse import quote
 
 from coordinator.hash_ring import ConsistentHashRing
 from coordinator.quorum import ReplicaState
+from coordinator.versioning import compare_states
 
 
 class MigrationCopy:
@@ -122,3 +124,89 @@ class MigrationCopy:
             await self.replay(shard, self.progress["replay_targets"][shard])
         self.progress["phase"] = "prepared"
         self.store.prepare_migration(self.job["id"], self.progress)
+
+
+class MigrationFinalize(MigrationCopy):
+    """Finish replay under durable generation fences, verify, then let caller publish."""
+    def __init__(self, store, job, leaders, client, groups):
+        super().__init__(store, job, leaders, client)
+        self.progress = job["progress"]
+        self.groups = groups
+
+    async def fence(self, rollback=False):
+        # All participants (including a departing or incoming group) advance.
+        # CAS plus job identity prevents delayed commands undoing a later fence.
+        async def one(shard):
+            response = await self.client.post(self.leaders[shard] + "/internal/migration/fence", json={
+                "source_generation": self.job["source_generation"], "job_id": self.job["id"],
+                "rollback": rollback,
+            })
+            response.raise_for_status()
+            expected = self.job["source_generation"] + (0 if rollback else 1)
+            if response.json().get("generation") != expected:
+                raise ValueError("Fence generation mismatch")
+        results = await asyncio.gather(*(one(s) for s in sorted(self.leaders)), return_exceptions=True)
+        if any(isinstance(r, BaseException) for r in results):
+            raise ValueError("One or more generation fences unconfirmed")
+
+    async def verify(self, source):
+        cursor = None
+        while True:
+            params = {"limit": self.page_size}
+            if cursor is not None:
+                params.update(after_table=cursor[0], after_key=cursor[1])
+            page = await self.get(source, "/internal/migration/scan", params)
+            last = cursor
+            for row in page["records"]:
+                table, key = row["table"], row["key"]
+                pair = (table, key)
+                if last is not None and pair <= last:
+                    raise ValueError("Invalid verification cursor")
+                last = pair
+                target = self.new.get_shard(table, key)
+                if self.old.get_shard(table, key) != source or target == source:
+                    continue
+                state = ReplicaState.model_validate(row).model_dump()
+                path = f"/internal/tables/{quote(table, safe='')}/records/{quote(key, safe='')}/state"
+                async def matches(member):
+                    result = await self.client.get(member["url"] + path)
+                    result.raise_for_status()
+                    return compare_states(ReplicaState.model_validate(result.json()).model_dump(), state) == 0
+                if not all(await asyncio.gather(*(matches(m) for m in self.groups[target]))):
+                    raise ValueError("Destination state differs from source")
+                self.progress["verified_keys"] += 1
+            self.save()
+            if page["next_cursor"] is None:
+                break
+            if last is None or last == cursor or list(last) != page["next_cursor"]:
+                raise ValueError("Invalid verification cursor")
+            cursor = last
+
+    async def finish(self):
+        self.progress["phase"] = "fencing"
+        self.save()
+        await self.fence()
+        self.progress["phase"] = "final_replay"
+        for source in self.sources:
+            self.progress["replay_targets"][source] = await self.watermark(source)
+        self.save()
+        for source in self.sources:
+            await self.replay(source, self.progress["replay_targets"][source])
+        self.progress.update(phase="verifying", verified_keys=0)
+        self.save()
+        for source in self.sources:
+            await self.verify(source)
+        async def ready(member):
+            health, readiness = await asyncio.gather(
+                self.client.get(member["url"] + "/health"),
+                self.client.get(member["url"] + "/ready"),
+            )
+            health.raise_for_status()
+            readiness.raise_for_status()
+            identity = health.json()
+            return (identity.get("status") == "ok" and readiness.json().get("status") == "ready"
+                    and all(identity.get(k) == member[k] for k in ("shard_id", "replica_id", "role")))
+        if not all(await asyncio.gather(*(ready(m) for shard in self.job["candidate_shards"] for m in self.groups[shard]))):
+            raise ValueError("Candidate replica not ready")
+        self.progress["phase"] = "verified"
+        self.save()

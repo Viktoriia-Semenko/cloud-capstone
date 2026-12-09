@@ -66,7 +66,7 @@ class TopologyStore:
             state = self._read(db)
             if not candidate or not set(candidate) <= self.allowed or candidate == state["active_shards"]:
                 raise ValueError("Invalid candidate membership")
-            if state["migration"] and state["migration"]["status"] == "copying":
+            if state["migration"] and state["migration"]["status"] in {"copying", "prepared", "finalizing"}:
                 raise ValueError("Migration already running")
             job = {"id": job_id, "status": "copying", "source_generation": state["generation"],
                    "candidate_generation": state["generation"] + 1, "candidate_shards": candidate,
@@ -83,7 +83,7 @@ class TopologyStore:
     def _running_job(self, db, job_id):
         state = self._read(db)
         job = state["migration"]
-        if not job or job["id"] != job_id or job["status"] != "copying" or job["source_generation"] != state["generation"]:
+        if not job or job["id"] != job_id or job["status"] not in {"copying", "finalizing"} or job["source_generation"] != state["generation"]:
             raise ValueError("No matching migration for active generation")
         return job
 
@@ -95,6 +95,25 @@ class TopologyStore:
             job["progress"] = progress
             db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
 
+    def begin_finalization(self, job_id):
+        with self.transaction() as db:
+            state = self._read(db)
+            job = state["migration"]
+            if not job or job["id"] != job_id or job["status"] != "prepared" or job["source_generation"] != state["generation"]:
+                raise ValueError("Migration is not prepared")
+            job["status"] = "finalizing"
+            job["progress"]["phase"] = "fencing"
+            db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
+            return job
+
+    def mark_fences_restored(self, job_id):
+        with self.transaction() as db:
+            job = self._read(db)["migration"]
+            if not job or job["id"] != job_id or job["status"] != "aborted":
+                raise ValueError("No matching aborted migration")
+            job["fences_restored"] = True
+            db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
+
     def abort_migration(self, job_id, reason):
         with self.transaction() as db:
             job = self._running_job(db, job_id)
@@ -103,9 +122,11 @@ class TopologyStore:
             db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
 
     def commit_migration(self, job_id):
-        """Only the future worker may call this AFTER durability verification and fencing."""
+        """Publish only a finalizing job whose durable progress reached verification."""
         with self.transaction() as db:
             job = self._running_job(db, job_id)
+            if job["status"] != "finalizing" or job["progress"].get("phase") != "verified":
+                raise ValueError("Migration has not been verified")
             job["status"] = "committed"
             db.execute("UPDATE topology SET generation=?, active=?, migration=? WHERE id=1",
                        (job["candidate_generation"], json.dumps(job["candidate_shards"]), json.dumps(job)))
@@ -116,7 +137,7 @@ class TopologyStore:
         with self.transaction() as db:
             state = self._read(db)
             job = state["migration"]
-            if job and job["status"] in {"copying", "prepared"}:
+            if job and job["status"] in {"copying", "prepared", "finalizing"}:
                 job["status"] = "aborted"
                 job["reason"] = "coordinator_restart"
                 db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))

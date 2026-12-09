@@ -18,11 +18,21 @@ def gauge(name, description, value):
 
 
 class CoordinatorCollector:
-    def __init__(self, topology_ready):
+    def __init__(self, topology_ready, distribution=None):
         self.topology_ready = topology_ready
+        self.distribution = distribution
 
     def collect(self):
         yield gauge("capstone_node_ready", "Coordinator topology registered; not a quorum probe", int(self.topology_ready()))
+        snapshot = self.distribution() if self.distribution else None
+        owned = GaugeMetricFamily("capstone_shard_owned_live_records", "Non-atomic sampled live keys on their current owners", labels=["logical_shard"])
+        if snapshot is not None:
+            counts, generation, age = snapshot
+            for shard_id, count in sorted(counts.items()):
+                owned.add_metric([shard_id], count)
+            yield gauge("capstone_distribution_generation", "Generation of logical distribution sample", generation)
+            yield gauge("capstone_distribution_sample_age_seconds", "Age of logical distribution sample", age)
+        yield owned
 
 
 class ShardCollector:
@@ -43,7 +53,7 @@ class ShardCollector:
             storage_ready = 0
         yield gauge("capstone_node_ready", "Local replica storage accessible", storage_ready)
         if self.role == "leader":
-            yield gauge("capstone_shard_live_records", "Live records on the authoritative leader", count)
+            yield gauge("capstone_shard_live_records", "Physical live records on the leader (including retained migration copies)", count)
         else:
             events, seconds = self.replication.lag_snapshot() if self.replication else (None, None)
             yield gauge("capstone_replication_lag_events", "Unapplied leader events after last durable batch", events)

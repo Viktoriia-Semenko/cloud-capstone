@@ -16,7 +16,7 @@ from observability.cluster import ShardCollector, registered_collector
 from observability.tracing import TraceMiddleware, traced_client, log_event
 from observability.build_info import build_identity
 from shard.replication import FollowerReplication
-from shard.storage import RecordExists, RecordMissing, SQLiteStore
+from shard.storage import RecordExists, RecordMissing, SQLiteStore, StaleGeneration
 from shard.write_quorum import wait_for_write_quorum, write_settings
 
 
@@ -155,12 +155,24 @@ def version():
             "role": REPLICA_ROLE, **build_identity()}
 
 
-async def write_mutation(table: str, key: str, operation: str, value=None):
+def client_write_generation(x_ring_generation: int | None = Header(default=None),
+                            x_migration_token: str | None = Header(default=None)):
+    token = os.getenv("MIGRATION_TOKEN", "")
+    if token and (not x_migration_token or not hmac.compare_digest(token.encode(), x_migration_token.encode())):
+        raise HTTPException(status_code=403, detail="Write access denied")
+    if token and x_ring_generation is None:
+        raise HTTPException(status_code=409, detail="Ring generation required")
+    return x_ring_generation if x_ring_generation is not None else 1
+
+
+async def write_mutation(table: str, key: str, operation: str, value=None, generation=1):
     try:
         writes, urls, timeout = write_settings()
         event = await asyncio.to_thread(
-            get_store().mutate, table, key, operation, value
+            get_store().mutate, table, key, operation, value, generation
         )
+    except StaleGeneration:
+        raise HTTPException(status_code=503, detail="Write fenced by topology generation") from None
     except RecordExists:
         raise HTTPException(status_code=409, detail="Record already exists") from None
     except RecordMissing:
@@ -182,8 +194,8 @@ async def write_mutation(table: str, key: str, operation: str, value=None):
     status_code=status.HTTP_201_CREATED,
     dependencies=[Depends(require_leader)],
 )
-async def create_record(table: str, record: RecordCreate):
-    event = await write_mutation(table, record.key, "CREATE", record.value)
+async def create_record(table: str, record: RecordCreate, generation: int = Depends(client_write_generation)):
+    event = await write_mutation(table, record.key, "CREATE", record.value, generation)
 
     return {"key": event["key"], "value": event["value"]}
 
@@ -225,8 +237,8 @@ def repair_record(table: str, key: str, state: ReplicaState):
 
 
 @app.put("/internal/tables/{table}/records/{key}", dependencies=[Depends(require_leader)])
-async def update_record(table: str, key: str, update: ValueUpdate):
-    event = await write_mutation(table, key, "UPDATE", update.value)
+async def update_record(table: str, key: str, update: ValueUpdate, generation: int = Depends(client_write_generation)):
+    event = await write_mutation(table, key, "UPDATE", update.value, generation)
 
     return {"key": key, "value": event["value"]}
 
@@ -236,8 +248,8 @@ async def update_record(table: str, key: str, update: ValueUpdate):
     status_code=status.HTTP_204_NO_CONTENT,
     dependencies=[Depends(require_leader)],
 )
-async def delete_record(table: str, key: str):
-    await write_mutation(table, key, "DELETE")
+async def delete_record(table: str, key: str, generation: int = Depends(client_write_generation)):
+    await write_mutation(table, key, "DELETE", generation=generation)
 
 
 @app.get("/internal/replication/log", dependencies=[Depends(require_leader)])
@@ -304,3 +316,18 @@ async def migration_import(request: MigrationImport):
     if not await wait_for_write_quorum(result["sequence"], REPLICA_ID, 3, urls, timeout):
         raise HTTPException(status_code=503, detail="Migration durability unconfirmed; retry safely")
     return result
+
+
+class FenceRequest(BaseModel):
+    source_generation: int = Field(ge=1)
+    job_id: str = Field(min_length=1, max_length=128)
+    rollback: bool = False
+
+
+@app.post("/internal/migration/fence", dependencies=[Depends(require_migration_access)])
+def migration_fence(request: FenceRequest):
+    try:
+        generation = get_store().fence_generation(request.source_generation, request.job_id, rollback=request.rollback)
+    except StaleGeneration:
+        raise HTTPException(status_code=409, detail="Conflicting write fence") from None
+    return {"generation": generation}

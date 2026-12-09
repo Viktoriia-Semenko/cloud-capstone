@@ -234,7 +234,7 @@ paths:
 
   /shards/migrations:
     post:
-      summary: Start a background seed copy and bounded replay without changing routing
+      summary: Start scale-out or scale-in seed copy and bounded replay without changing routing
       parameters:
         - name: X-Migration-Token
           in: header
@@ -251,6 +251,10 @@ paths:
               properties:
                 shard_id:
                   type: string
+                action:
+                  type: string
+                  enum: [add, remove]
+                  default: add
       responses:
         '202':
           description: Background copy accepted; inspect topology for progress
@@ -260,6 +264,42 @@ paths:
           description: Candidate not ready or another migration running
         '503':
           description: Persistent topology or leader unavailable
+
+  /shards/migrations/{job_id}/finalize:
+    post:
+      summary: Fence writes, finish replay, verify all destination replicas and commit routing
+      parameters:
+        - {name: job_id, in: path, required: true, schema: {type: string}}
+        - {name: X-Migration-Token, in: header, required: true, schema: {type: string}}
+      responses:
+        '202': {description: Finalization accepted; poll topology}
+        '403': {description: Migration access denied}
+        '409': {description: Migration not prepared or worker running}
+        '503': {description: Migration unavailable}
+
+  /shards/migrations/{job_id}/recover:
+    post:
+      summary: Restore source generation fences after aborted finalization
+      parameters:
+        - {name: job_id, in: path, required: true, schema: {type: string}}
+        - {name: X-Migration-Token, in: header, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Aborted source fences restored}
+        '403': {description: Migration access denied}
+        '409': {description: No matching aborted job}
+        '503': {description: Fence recovery incomplete}
+
+  /shards/distribution:
+    get:
+      summary: Count logical owners and physical live copies on active leaders (non-atomic scan)
+      parameters:
+        - {name: table, in: query, required: false, schema: {type: string}}
+        - {name: X-Migration-Token, in: header, required: true, schema: {type: string}}
+      responses:
+        '200': {description: Active generation and distribution counts}
+        '403': {description: Migration access denied}
+        '409': {description: Ring changed; retry}
+        '503': {description: Scan unavailable}
 
   /shards/topology:
     get:

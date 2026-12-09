@@ -18,6 +18,7 @@ services:
     environment:
       METRICS_PORT: "9100"
       COORDINATOR_DB_PATH: /data/coordinator.sqlite3
+      DISTRIBUTION_SAMPLE_INTERVAL: "${DISTRIBUTION_SAMPLE_INTERVAL:-30}"
       MIGRATION_TOKEN: "${MIGRATION_TOKEN:-}"
       EXPECTED_SHARDS: shard-1,shard-2
       STAGED_SHARDS: shard-3

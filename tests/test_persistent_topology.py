@@ -24,6 +24,14 @@ def register(client, group):
             "url": f"http://{host}:{8000 + int(group[-1])}"}).status_code == 201
 
 
+def simulate_verified_commit(store, job_id):
+    # Unit-test topology persistence independently of network/data migration.
+    store.prepare_migration(job_id, {})
+    store.begin_finalization(job_id)
+    store.update_progress(job_id, {"phase": "verified"})
+    store.commit_migration(job_id)
+
+
 def test_catalogue_and_members_survive_restart(config):
     with TestClient(coordinator.app) as client:
         assert client.get("/ready").status_code == 503
@@ -67,7 +75,7 @@ def test_committed_generation_restored(config):
         store = coordinator.topology_store
         store.begin_migration("job-1", ["shard-1", "shard-2", "shard-3"])
         # Simulate future worker's already verified commit; no data migration in this test.
-        store.commit_migration("job-1")
+        simulate_verified_commit(store, "job-1")
     with TestClient(coordinator.app) as client:
         state = client.get("/replica-sets").json()
         assert state["ring_generation"] == 2
@@ -81,7 +89,7 @@ def test_committed_generation_restored(config):
 def test_persisted_membership_not_silently_replaced(config):
     store = TopologyStore(config, ["shard-1", "shard-2"], ["shard-1", "shard-2", "shard-3"])
     store.begin_migration("job", ["shard-1", "shard-2", "shard-3"])
-    store.commit_migration("job")
+    simulate_verified_commit(store, "job")
     with pytest.raises(ValueError, match="conflicts"):
         TopologyStore(config, ["shard-1", "shard-2"], ["shard-1", "shard-2"])
 
@@ -92,9 +100,9 @@ def test_scale_in_membership_persisted(config):
             register(client, group)
         store = coordinator.topology_store
         store.begin_migration("add", ["shard-1", "shard-2", "shard-3"])
-        store.commit_migration("add")
+        simulate_verified_commit(store, "add")
         store.begin_migration("remove", ["shard-1", "shard-2"])
-        store.commit_migration("remove")
+        simulate_verified_commit(store, "remove")
     with TestClient(coordinator.app) as client:
         state = client.get("/replica-sets").json()
         assert state["ring_generation"] == 3
