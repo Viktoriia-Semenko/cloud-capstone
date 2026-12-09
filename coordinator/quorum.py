@@ -5,7 +5,7 @@ from typing import Any
 
 import httpx
 
-from coordinator.versioning import validate_timestamp
+from coordinator.versioning import compare_states, validate_timestamp, version_order
 from observability.tracing import traced_client
 from fastapi import HTTPException
 from pydantic import BaseModel, StrictBool, StrictInt, ValidationError, model_validator
@@ -104,18 +104,23 @@ async def read_quorum(members, path, key, count):
         if len(states) < count:
             raise HTTPException(status_code=503, detail="Read quorum unavailable")
 
-        newest = max((state for _, state in states), key=lambda state: state.version)
-
-        for _, state in states:
-            if state.version == newest.version and state != newest:
-                raise HTTPException(status_code=502, detail="Conflicting replica versions")
+        try:
+            by_identity = {}
+            for _, state in states:
+                payload = state.model_dump()
+                identity = version_order(payload)
+                if identity in by_identity:
+                    compare_states(payload, by_identity[identity])
+                by_identity[identity] = payload
+            newest = max((state for _, state in states),
+                         key=lambda state: version_order(state.model_dump()))
+            stale = [replica for replica, state in states
+                     if compare_states(state.model_dump(), newest.model_dump()) < 0]
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail="Conflicting replica versions") from exc
 
         repairs = await asyncio.gather(
-            *(
-                repair_replica(client, replica, path, newest)
-                for replica, state in states
-                if state.version < newest.version
-            )
+            *(repair_replica(client, replica, path, newest) for replica in stale)
         )
 
     headers = {

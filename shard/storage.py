@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import time
@@ -5,7 +6,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from coordinator.versioning import MAX_TIMESTAMP, valid_origin, validate_timestamp
+from coordinator.versioning import (
+    MAX_TIMESTAMP, canonical_json, compare_states, valid_origin, validate_timestamp,
+)
 
 
 class RecordExists(Exception):
@@ -50,6 +53,10 @@ class SQLiteStore:
                 CREATE TABLE IF NOT EXISTS replication_progress (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
                     last_offset INTEGER NOT NULL CHECK(last_offset >= 0)
+                );
+                CREATE TABLE IF NOT EXISTS applied_event_receipts (
+                    sequence INTEGER PRIMARY KEY,
+                    digest TEXT NOT NULL
                 );
                 INSERT OR IGNORE INTO replication_progress(id, last_offset)
                 VALUES (1, 0);
@@ -276,12 +283,24 @@ class SQLiteStore:
                     raise ValueError("Invalid event sequence")
 
                 if sequence <= offset:
+                    receipt = db.execute(
+                        "SELECT digest FROM applied_event_receipts WHERE sequence=?", (sequence,)
+                    ).fetchone()
+                    if receipt is not None:
+                        if receipt["digest"] != self._event_digest(event):
+                            raise ValueError("Conflicting replay for applied sequence")
+                    else:
+                        # Pre-M4.2 offsets have no receipts. Check the current
+                        # identity for corruption but never reapply old offsets.
+                        self._apply_event(db, event, replay_only=True)
                     continue
 
                 if sequence != offset + 1:
                     raise ValueError("Replication log contains a gap")
 
                 self._apply_event(db, event)
+                db.execute("INSERT INTO applied_event_receipts(sequence, digest) VALUES (?, ?)",
+                           (sequence, self._event_digest(event)))
                 offset = sequence
 
             db.execute(
@@ -291,7 +310,13 @@ class SQLiteStore:
 
         return offset
 
-    def _apply_event(self, db, event: dict[str, Any]) -> None:
+    @staticmethod
+    def _event_digest(event):
+        fields = ("sequence", "table", "key", "operation", "value", "version", "deleted",
+                  "timestamp_ns", "origin", "timestamp_legacy")
+        return hashlib.sha256(canonical_json([event[f] for f in fields]).encode()).hexdigest()
+
+    def _apply_event(self, db, event: dict[str, Any], *, replay_only=False) -> None:
         table = event["table"]
         key = event["key"]
         version = event["version"]
@@ -325,18 +350,11 @@ class SQLiteStore:
 
         state = self._state(row, key)
 
-        if version < state["version"]:
+        # The log sequence must be contiguous, but per-key counters can
+        # differ across origins. A stale valid event still advances the offset.
+        comparison = compare_states(event, state)
+        if replay_only or comparison <= 0:
             return
-
-        if version == state["version"]:
-            if (state["value"] != value or state["deleted"] != deleted
-                    or validate_timestamp(state) != (timestamp, origin, legacy)):
-                raise ValueError("Conflicting state for the same version")
-
-            return
-
-        if version != state["version"] + 1:
-            raise ValueError("Record version contains a gap")
 
         payload = (
             None if deleted else json.dumps(value, ensure_ascii=False, allow_nan=False)
@@ -362,6 +380,8 @@ class SQLiteStore:
         deleted = state["deleted"]
         value = state["value"]
 
+        if state.get("key") != key:
+            raise ValueError("Repair key does not match")
         if type(version) is not int or version < 1:
             raise ValueError("Invalid repair version")
 
@@ -380,14 +400,7 @@ class SQLiteStore:
             ).fetchone()
             current = self._state(row, key)
 
-            if version < current["version"]:
-                return False
-
-            if version == current["version"]:
-                if (current["value"] != value or current["deleted"] != deleted
-                        or validate_timestamp(current) != (timestamp, origin, legacy)):
-                    raise ValueError("Conflicting state for the same version")
-
+            if compare_states(state, current) <= 0:
                 return False
 
             payload = (
