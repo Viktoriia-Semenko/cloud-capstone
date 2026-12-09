@@ -4,6 +4,8 @@ import time
 
 import httpx
 
+from observability.tracing import traced_client
+
 
 async def follower_ack(client, url, sequence):
     try:
@@ -30,7 +32,7 @@ async def wait_for_write_quorum(sequence, leader_id, writes, urls, timeout):
     deadline = time.monotonic() + timeout
     urls = list(dict.fromkeys(url.rstrip("/") for url in urls))
 
-    async with httpx.AsyncClient(timeout=0.5, trust_env=False) as client:
+    async with traced_client(timeout=0.5, trust_env=False) as client:
         while time.monotonic() < deadline:
             remaining = deadline - time.monotonic()
 

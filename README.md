@@ -910,3 +910,44 @@ alert rules and JSON trace correlation are implemented in subsequent steps.
 The metrics listener is enabled by Compose; direct Python runs can opt in via
 `METRICS_PORT`. The implementation assumes one Uvicorn process per container,
 consistent with the existing deployment. AWS verification is still required.
+
+### Structured logs and request correlation
+
+Coordinator and shard HTTP request logs are single-line JSON. They contain UTC
+`timestamp`, `level`, `event`, `service`, `shard_id`, `replica_id`, `trace_id`,
+route template, HTTP method, status and `duration_ms`. A valid `X-Trace-ID` is a
+non-zero 32-character lowercase hexadecimal string; missing, invalid or repeated
+headers are replaced with a generated ID. Responses return the accepted ID.
+The internal HTTP client propagates it through fan-out, quorum calls and read
+repair. A follower poll starts its own trace context; applied batches, retry and
+recovery events can be correlated with the leader's replication-log request.
+This is request correlation, not full distributed span tracing or authentication.
+Application logs omit keys, values, credentials, raw paths and exception messages.
+Uvicorn access logging is disabled in Compose and the image default, and HTTPX
+INFO URL logging is suppressed. Uvicorn lifecycle messages remain ordinary text.
+For unexpected request exceptions before response start the client gets a generic
+500 and a trace ID; the log records the exception class only. Failures after
+response start are still propagated to the server.
+
+Verify after `docker compose up --build -d --force-recreate` (the coordinator's
+in-memory table catalogue is reset on restart, so create a fresh demo table):
+
+```bash
+TABLE="m4_trace_$(date +%s)"
+TRACE=$(python -c 'import uuid; print(uuid.uuid4().hex)')
+curl -fsS -X POST http://localhost:8080/tables \
+  -H 'Content-Type: application/json' \
+  -d "{\"name\":\"$TABLE\",\"partition_key\":\"id\"}"
+curl -fsS -X POST "http://localhost:8080/tables/$TABLE/records" \
+  -H 'Content-Type: application/json' -d '{"key":"demo","value":{"n":1}}'
+curl -i -H "X-Trace-ID: $TRACE" \
+  "http://localhost:8080/tables/$TABLE/records/demo"
+docker compose logs --since 5m --no-color | grep "$TRACE"
+```
+
+The read response should include `X-Trace-ID`; under W=1/R=3 a successful strict
+read should produce a coordinator log and three replica logs for the same ID.
+An invalid ID (`X-Trace-ID: invalid`) should return a newly generated ID. Logs
+can be inspected with `docker compose logs --since 1m --no-color`; routine
+replication polling produces frequent entries. Do not store sensitive values in
+trace headers. Trace IDs are not Prometheus labels.

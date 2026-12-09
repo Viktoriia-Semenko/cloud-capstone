@@ -8,6 +8,7 @@ from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
 from coordinator.quorum import QuorumConfig, read_quorum
 from observability.metrics import HttpMetrics, MetricsMiddleware
+from observability.tracing import TraceMiddleware, traced_client
 
 
 QUORUM = QuorumConfig.from_env()
@@ -27,6 +28,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(TraceMiddleware, service="coordinator")
 app.add_middleware(MetricsMiddleware, metrics=metrics)
 
 tables = {}
@@ -152,7 +154,7 @@ async def create_record(table: str, record: RecordCreate):
         shard_url = shards[shard_id]
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with traced_client(timeout=5.0) as client:
                 shard_response = await client.post(
                     f"{shard_url}/internal/tables/{table}/records",
                     json=record.model_dump(),
@@ -218,7 +220,7 @@ def rotated_members(shard_id: str):
 async def balanced_read(shard_id: str, path: str):
     candidates, next_position = rotated_members(shard_id)
 
-    async with httpx.AsyncClient(timeout=2.0) as client:
+    async with traced_client(timeout=2.0) as client:
         for skipped, replica in enumerate(candidates):
             try:
                 result = await client.get(replica["url"] + path)
@@ -305,7 +307,7 @@ async def read_record(
         shard_url = shards[shard_id]
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with traced_client(timeout=5.0) as client:
                 shard_response = await client.get(
                     f"{shard_url}/internal/tables/{table}/records/{key}"
                 )
@@ -386,7 +388,7 @@ async def record_exists(
         shard_url = shards[shard_id]
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with traced_client(timeout=5.0) as client:
                 shard_response = await client.get(
                     f"{shard_url}/internal/tables/{table}/records/{key}/exists"
                 )
@@ -423,7 +425,7 @@ async def update_record(table: str, key: str, update: ValueUpdate):
         shard_url = shards[shard_id]
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with traced_client(timeout=5.0) as client:
                 shard_response = await client.put(
                     f"{shard_url}/internal/tables/{table}/records/{key}",
                     json=update.model_dump(),
@@ -485,7 +487,7 @@ async def delete_record(table: str, key: str):
         shard_url = shards[shard_id]
 
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with traced_client(timeout=5.0) as client:
                 shard_response = await client.delete(
                     f"{shard_url}/internal/tables/{table}/records/{key}"
                 )

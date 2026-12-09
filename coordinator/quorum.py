@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import httpx
+
+from observability.tracing import traced_client
 from fastapi import HTTPException
 from pydantic import BaseModel, StrictBool, StrictInt, ValidationError, model_validator
 
@@ -79,7 +81,7 @@ async def repair_replica(client, replica, path, newest):
 
 
 async def read_quorum(members, path, key, count):
-    async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+    async with traced_client(timeout=2.0, trust_env=False) as client:
         responses = await asyncio.gather(
             *(fetch_state(client, replica, path, key) for replica in members[:count])
         )

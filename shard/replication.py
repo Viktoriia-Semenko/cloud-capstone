@@ -3,10 +3,9 @@ import logging
 
 import httpx
 
+from observability.tracing import traced_client, trace_scope, log_event
+
 from shard.storage import SQLiteStore
-
-
-logger = logging.getLogger(__name__)
 
 
 class FollowerReplication:
@@ -16,6 +15,8 @@ class FollowerReplication:
         leader_url: str,
         poll_interval: float = 0.25,
         batch_size: int = 100,
+        shard_id: str = "",
+        replica_id: str = "",
     ):
         if poll_interval <= 0 or not 1 <= batch_size <= 1000:
             raise ValueError("Invalid replication configuration")
@@ -26,6 +27,7 @@ class FollowerReplication:
         self.batch_size = batch_size
         self.startup_offset = store.replication_offset()
         self.last_error: str | None = None
+        self.identity = {"shard_id": shard_id, "replica_id": replica_id}
 
     async def sync_once(self, client: httpx.AsyncClient) -> int:
         offset = await asyncio.to_thread(self.store.replication_offset)
@@ -50,21 +52,25 @@ class FollowerReplication:
         return len(events)
 
     async def run(self):
-        logger.info("Replication starts at offset %s", self.startup_offset)
+        log_event("replication_started", "shard", **self.identity, offset=self.startup_offset)
 
-        async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+        async with traced_client(timeout=2.0, trust_env=False) as client:
             while True:
-                try:
-                    count = await self.sync_once(client)
-                    self.last_error = None
-                except Exception as exc:
-                    message = str(exc)
-
-                    if message != self.last_error:
-                        logger.warning("Replication retry: %s", message)
-
-                    self.last_error = message
-                    count = 0
+                with trace_scope():
+                    try:
+                        count = await self.sync_once(client)
+                        if self.last_error is not None:
+                            log_event("replication_recovered", "shard", **self.identity)
+                        self.last_error = None
+                        if count:
+                            log_event("replication_applied", "shard", **self.identity, event_count=count)
+                    except Exception as exc:
+                        error_type = type(exc).__name__
+                        if error_type != self.last_error:
+                            log_event("replication_retry", "shard", **self.identity,
+                                      level=logging.WARNING, error_type=error_type)
+                        self.last_error = error_type
+                        count = 0
 
                 if count < self.batch_size:
                     await asyncio.sleep(self.poll_interval)

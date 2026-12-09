@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from coordinator.quorum import ReplicaState
 from observability.metrics import HttpMetrics, MetricsMiddleware
+from observability.tracing import TraceMiddleware, traced_client, log_event
 from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
 from shard.write_quorum import wait_for_write_quorum, write_settings
@@ -56,7 +57,7 @@ async def lifespan(app: FastAPI):
 
     shard_url = os.environ["SHARD_URL"].rstrip("/")
 
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with traced_client(timeout=5.0) as client:
         response = await client.post(
             f"{coordinator_url}/shards/register",
             json={
@@ -69,7 +70,7 @@ async def lifespan(app: FastAPI):
 
         response.raise_for_status()
 
-    print(f"Registered {REPLICA_ID} ({REPLICA_ROLE}) for {SHARD_ID} with Coordinator")
+    log_event("shard_registered", "shard", shard_id=SHARD_ID, replica_id=REPLICA_ID, role=REPLICA_ROLE)
 
     replication = None
     worker = None
@@ -79,6 +80,7 @@ async def lifespan(app: FastAPI):
             get_store(),
             os.environ["LEADER_URL"],
             poll_interval=float(os.getenv("REPLICATION_POLL_INTERVAL", "0.25")),
+            shard_id=SHARD_ID, replica_id=REPLICA_ID,
         )
         worker = asyncio.create_task(replication.run())
 
@@ -101,6 +103,7 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan,
 )
+app.add_middleware(TraceMiddleware, service="shard", shard_id=SHARD_ID, replica_id=REPLICA_ID)
 app.add_middleware(MetricsMiddleware, metrics=metrics)
 
 
