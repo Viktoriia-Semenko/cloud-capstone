@@ -215,6 +215,23 @@ paths:
                     type: integer
                     example: 3
 
+  /shards/candidate/{shard_id}:
+    get:
+      summary: Preview an eligible staged shard without changing active routing
+      parameters:
+        - name: shard_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Pending or eligible candidate membership and ring sizes
+        '404':
+          description: Unknown staged shard
+        '503':
+          description: Initial topology not registered
+
   /replica-sets:
     get:
       summary: Inspect logical shard membership and hash ring size

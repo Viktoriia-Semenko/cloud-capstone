@@ -18,6 +18,7 @@ services:
     environment:
       METRICS_PORT: "9100"
       EXPECTED_SHARDS: shard-1,shard-2
+      STAGED_SHARDS: shard-3
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       READ_QUORUM: "${READ_QUORUM:-3}"
     ports:
@@ -169,6 +170,77 @@ services:
       coordinator:
         condition: service_healthy
 
+  shard-3:
+    profiles: [scale]
+    image: cloud-capstone:m4
+    command:
+      - python
+      - -m
+      - uvicorn
+      - --no-access-log
+      - shard.main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8003"
+    environment:
+      METRICS_PORT: "9100"
+      SHARD_DB_PATH: /data/replica.sqlite3
+      SHARD_ID: shard-3
+      REPLICA_ID: shard-3-leader
+      WRITE_QUORUM: "${WRITE_QUORUM:-1}"
+      FOLLOWER_URLS: http://shard-3-follower-1:8003,http://shard-3-follower-2:8003
+      REPLICA_ROLE: leader
+      SHARD_URL: http://shard-3:8003
+      COORDINATOR_URL: http://coordinator:8000
+    ports:
+      - "127.0.0.1:18003:8003"
+    volumes:
+      - shard-3-data:/data
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  shard-3-follower-1:
+    profiles: [scale]
+    image: cloud-capstone:m4
+    command: ["python", "-m", "uvicorn", "--no-access-log", "shard.main:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment:
+      METRICS_PORT: "9100"
+      SHARD_DB_PATH: /data/replica.sqlite3
+      SHARD_ID: shard-3
+      REPLICA_ID: shard-3-follower-1
+      REPLICA_ROLE: follower
+      LEADER_URL: http://shard-3:8003
+      REPLICATION_POLL_INTERVAL: "${REPLICATION_POLL_INTERVAL:-0.25}"
+      SHARD_URL: http://shard-3-follower-1:8003
+      COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-3-follower-1-data:/data
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  shard-3-follower-2:
+    profiles: [scale]
+    image: cloud-capstone:m4
+    command: ["python", "-m", "uvicorn", "--no-access-log", "shard.main:app", "--host", "0.0.0.0", "--port", "8003"]
+    environment:
+      METRICS_PORT: "9100"
+      SHARD_DB_PATH: /data/replica.sqlite3
+      SHARD_ID: shard-3
+      REPLICA_ID: shard-3-follower-2
+      REPLICA_ROLE: follower
+      LEADER_URL: http://shard-3:8003
+      REPLICATION_POLL_INTERVAL: "${REPLICATION_POLL_INTERVAL:-0.25}"
+      SHARD_URL: http://shard-3-follower-2:8003
+      COORDINATOR_URL: http://coordinator:8000
+    volumes:
+      - shard-3-follower-2-data:/data
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
   prometheus:
     image: prom/prometheus:v3.5.0
     command:
@@ -222,3 +294,6 @@ volumes:
   shard-1-follower-2-data:
   shard-2-follower-1-data:
   shard-2-follower-2-data:
+  shard-3-data:
+  shard-3-follower-1-data:
+  shard-3-follower-2-data:

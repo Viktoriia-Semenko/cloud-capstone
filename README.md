@@ -1198,3 +1198,38 @@ use a full commit SHA (as CI does), not a mutable branch, for a known identity.
 The AWS deployment itself is verified separately. No volumes need to be removed.
 The `/version` response is intentionally limited to build and node identity,
 and never contains credentials, environment dumps or filesystem paths.
+
+## Milestone 5 — Staged shard registration (Step 09)
+
+Local Compose explicitly admits `shard-3` through `STAGED_SHARDS`; its three
+services are opt-in via the `scale` profile. Unknown shard IDs and unexpected
+staged replica identities/URLs are rejected. Duplicate registrations are
+idempotent. The fixed initial topology is unchanged; registration of a staged
+leader does not change the active hash ring or the initial readiness gate.
+`GET /shards/candidate/shard-3` returns `pending` until all three expected members
+respond with matching `/health` identities and successful `/ready` checks.
+Once eligible, the preview ring contains 300 virtual positions, while the
+active ring still has 200. Eligibility is a snapshot of local readiness, not
+replication freshness or durable migration completion. The preview never
+publishes the ring or redirects any public CRUD. `GET /replica-sets` reports
+registered groups (including pending ones) separately from active groups.
+
+After deploying this patch with the usual two-shard build, create a test table
+and record, then start just the new services without recreating the coordinator:
+
+```bash
+docker compose --profile scale up -d --no-deps shard-3 shard-3-follower-1 shard-3-follower-2
+curl -fsS http://localhost:8080/shards/candidate/shard-3
+curl -fsS http://localhost:8080/replica-sets
+```
+
+Repeat the candidate query after startup if the group is still pending.
+Read the existing record again: ownership has not changed. Stop a staged
+follower to confirm the preview returns pending while the initial two groups
+remain ready; restart it to recover eligibility. There is intentionally no
+activation endpoint yet: safe migration, durable topology and table metadata,
+atomic cutover, cleanup, scale-in, dynamic scrape targets and AWS provisioning
+belong to subsequent steps. Until then registration is in memory and a
+coordinator restart requires re-registration; Prometheus still monitors the
+original seven nodes. The fixed DNS allowlist is not authentication; use a
+trusted network, and never expose the registration API to untrusted clients.

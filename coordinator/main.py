@@ -1,3 +1,4 @@
+import asyncio
 import os
 from contextlib import asynccontextmanager
 import httpx
@@ -88,6 +89,21 @@ def expected_shards() -> set[str]:
     return {item.strip() for item in os.getenv("EXPECTED_SHARDS", "").split(",") if item.strip()}
 
 
+def staged_shards() -> set[str]:
+    # Explicit opt-in: never admit arbitrary new groups into a fixed topology.
+    return ({item.strip() for item in os.getenv("STAGED_SHARDS", "").split(",") if item.strip()}
+            - expected_shards()) if expected_shards() else set()
+
+
+def staged_member_url(shard_id: str, replica_id: str, role: str) -> str | None:
+    # The staged Compose group has fixed DNS identities, not caller-selected URLs.
+    if role == "leader" and replica_id == f"{shard_id}-leader":
+        return f"http://{shard_id}:8003"
+    if role == "follower" and replica_id in {f"{shard_id}-follower-1", f"{shard_id}-follower-2"}:
+        return f"http://{replica_id}:8003"
+    return None
+
+
 def topology_ready() -> bool:
     expected = expected_shards()
     return not expected or all(
@@ -116,9 +132,53 @@ async def list_replica_sets():
             shard_id for shard_id in shards
             if topology_ready() and len(replica_sets.get(shard_id, {})) == 3
         ),
+        "pending_shards": sorted((set(replica_sets) & staged_shards()) - set(shards)),
         "registered_replicas": sum(len(group) for group in replica_sets.values()),
         "hash_positions": hash_ring.position_count,
         "replica_sets": {key: list(group.values()) for key, group in sorted(replica_sets.items())},
+    }
+
+
+@app.get("/shards/candidate/{shard_id}")
+async def candidate_ring(shard_id: str):
+    """Preview membership only; never mutate the active routing ring."""
+    if shard_id not in staged_shards():
+        raise HTTPException(status_code=404, detail="Unknown staged shard")
+    require_topology()
+    group = list(replica_sets.get(shard_id, {}).values())
+    complete = len(group) == 3 and sum(m["role"] == "leader" for m in group) == 1
+
+    async def ready_member(client, member):
+        try:
+            health, ready = await asyncio.gather(
+                client.get(member["url"] + "/health"),
+                client.get(member["url"] + "/ready"),
+            )
+            identity = health.json()
+            return (health.status_code == ready.status_code == 200
+                    and identity.get("status") == "ok"
+                    and all(identity.get(k) == member[k] for k in ("shard_id", "replica_id", "role"))
+                    and ready.json().get("status") == "ready")
+        except (httpx.RequestError, ValueError, AttributeError):
+            return False
+
+    eligible = False
+    if complete:
+        async with traced_client(timeout=2.0, trust_env=False) as client:
+            eligible = all(await asyncio.gather(*(ready_member(client, m) for m in group)))
+    candidate = ConsistentHashRing(virtual_nodes=hash_ring.virtual_nodes)
+    for member_id in sorted(shards):
+        candidate.add_shard(member_id)
+    if eligible:
+        candidate.add_shard(shard_id)
+    return {
+        "shard_id": shard_id,
+        "status": "eligible" if eligible else "pending",
+        "registered_replicas": len(group),
+        "active_shards": sorted(shards),
+        "active_hash_positions": hash_ring.position_count,
+        "candidate_shards": sorted([*shards, shard_id] if eligible else shards),
+        "candidate_hash_positions": candidate.position_count,
     }
 
 
@@ -554,8 +614,11 @@ async def register_shard(shard: ShardRegistration, response: Response):
     if shard.role == "follower" and shard.replica_id is None:
         raise HTTPException(status_code=422, detail="Followers require a replica ID")
     expected = expected_shards()
-    if expected and shard.shard_id not in expected:
+    pending = shard.shard_id in staged_shards()
+    if expected and shard.shard_id not in expected and not pending:
         raise HTTPException(status_code=409, detail="Unknown logical shard")
+    if pending and shard_url != staged_member_url(shard.shard_id, replica_id, shard.role):
+        raise HTTPException(status_code=409, detail="Invalid staged replica identity or URL")
 
     group = replica_sets.get(shard.shard_id, {})
     member = {"shard_id": shard.shard_id, "replica_id": replica_id,
@@ -570,14 +633,14 @@ async def register_shard(shard: ShardRegistration, response: Response):
     if any(replica["url"] == shard_url or replica["replica_id"] == replica_id
            for members in replica_sets.values() for replica in members.values()):
         raise HTTPException(status_code=409, detail="Replica ID or URL already registered")
-    if shard.role == "leader" and shard.shard_id in shards:
+    if shard.role == "leader" and any(replica["role"] == "leader" for replica in group.values()):
         raise HTTPException(status_code=409, detail="Shard already has a leader")
     if len(group) >= 3 or (shard.role == "follower" and sum(
             replica["role"] == "follower" for replica in group.values()) >= 2):
         raise HTTPException(status_code=409, detail="Replica set is full")
 
     replica_sets.setdefault(shard.shard_id, {})[replica_id] = member
-    if shard.role == "leader":
+    if shard.role == "leader" and not pending:
         shards[shard.shard_id] = shard_url
         hash_ring.add_shard(shard.shard_id)
     return member

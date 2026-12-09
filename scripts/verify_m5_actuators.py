@@ -17,7 +17,9 @@ def verify(expected):
     coordinator = "http://127.0.0.1:8000"
     topology = get(coordinator, "/replica-sets")
     groups = topology["replica_sets"]
-    if not groups or set(topology["active_shards"]) != set(groups):
+    active = set(topology["active_shards"])
+    pending = set(topology.get("pending_shards", []))
+    if not active or active & pending or active | pending != set(groups):
         raise RuntimeError("Topology incomplete")
     nodes = [(coordinator, {"service": "coordinator"})]
     for group in groups.values():
