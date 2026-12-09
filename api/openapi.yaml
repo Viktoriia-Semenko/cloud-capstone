@@ -232,6 +232,35 @@ paths:
         '503':
           description: Initial topology not registered
 
+  /shards/migrations:
+    post:
+      summary: Start a background seed copy and bounded replay without changing routing
+      parameters:
+        - name: X-Migration-Token
+          in: header
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shard_id]
+              properties:
+                shard_id:
+                  type: string
+      responses:
+        '202':
+          description: Background copy accepted; inspect topology for progress
+        '403':
+          description: Migration access denied
+        '409':
+          description: Candidate not ready or another migration running
+        '503':
+          description: Persistent topology or leader unavailable
+
   /shards/topology:
     get:
       summary: Inspect persisted routing generation and latest migration state

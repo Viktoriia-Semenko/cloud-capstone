@@ -1296,3 +1296,44 @@ scale profile running and the migration token still exported, create a fresh
 table and record, restart only the coordinator (`docker compose --profile scale
 restart coordinator`), then repeat the record read and inspect `/shards/topology`.
 Do not remove volumes. The active generation stays at 1 in this step.
+
+### M5 — online seed copy and bounded replay (Step 10c.1)
+
+With local Compose `scale` profile and the same non-empty `MIGRATION_TOKEN`
+exported for coordinator and all leaders, start a seed copy:
+
+```bash
+curl -fsS -X POST http://localhost:8080/shards/migrations \
+  -H "X-Migration-Token: $MIGRATION_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"shard_id":"shard-3"}'
+curl -fsS http://localhost:8080/shards/topology | python -m json.tool
+```
+
+The authenticated start returns 202; a single background worker captures source
+log watermarks before scanning, copies only keys whose authoritative owner
+changes (including tombstones), then replays the contiguous log up to a fixed
+post-scan watermark per source. Imports preserve version identity and require
+all three destination replicas to acknowledge. Progress counts transfers,
+including idempotent retries, not unique records. The active ring never changes
+in this step; the final status `prepared` means a seed copy and bounded replay,
+**not** readiness for cutover. Writes after the replay target may not yet be on
+shard-3. A failed job is aborted; a restart aborts copying/prepared jobs and a
+new run can repeat the idempotent copy. No source data is deleted. The worker
+has a 15-minute total deadline and uses local Compose leader identities only.
+
+For a fresh demo table containing `record-1` through `record-40` (a moved key
+may be deleted through the public API before the copy), stop demo writes before
+starting the copy, then verify once status is `prepared`:
+
+```bash
+docker compose exec -T coordinator python - "$TABLE" 40 < scripts/verify_m5_seed_copy.py
+```
+
+The script compares source state with all destination replicas for moved keys,
+checks unchanged keys are absent from the fresh destination table, and checks
+public API responses. Tests also simulate changes during scan, a failed durable
+import and a replication log gap. Actual concurrent writes after the bounded
+replay target, destination-ahead conflict checks, final fencing and atomic ring
+activation are the next step (10c.2). The token is a local shared secret, not
+full internal API authentication; do not expose internal ports or publish it.
+AWS integration is not implemented by this patch.

@@ -87,6 +87,21 @@ class TopologyStore:
             raise ValueError("No matching migration for active generation")
         return job
 
+    def prepare_migration(self, job_id, progress):
+        """Seed and bounded replay complete; NOT a cutover or final verification."""
+        with self.transaction() as db:
+            job = self._running_job(db, job_id)
+            job["status"] = "prepared"
+            job["progress"] = progress
+            db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
+
+    def abort_migration(self, job_id, reason):
+        with self.transaction() as db:
+            job = self._running_job(db, job_id)
+            job["status"] = "aborted"
+            job["reason"] = reason
+            db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
+
     def commit_migration(self, job_id):
         """Only the future worker may call this AFTER durability verification and fencing."""
         with self.transaction() as db:
@@ -101,7 +116,7 @@ class TopologyStore:
         with self.transaction() as db:
             state = self._read(db)
             job = state["migration"]
-            if job and job["status"] == "copying":
+            if job and job["status"] in {"copying", "prepared"}:
                 job["status"] = "aborted"
                 job["reason"] = "coordinator_restart"
                 db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))

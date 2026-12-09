@@ -1,13 +1,16 @@
 import asyncio
+import hmac
+import uuid
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import httpx
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, status, Response
+from fastapi import FastAPI, Header, HTTPException, status, Response
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
 from coordinator.topology import TopologyStore
+from coordinator.migration import MigrationCopy
 from coordinator.quorum import QuorumConfig, read_quorum
 from observability.metrics import HttpMetrics, MetricsMiddleware
 from observability.cluster import CoordinatorCollector, registered_collector
@@ -23,11 +26,17 @@ metrics = HttpMetrics("coordinator")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialise_topology()
+    app.state.migration_task = None
     try:
         with registered_collector(metrics.registry, CoordinatorCollector(topology_ready)):
             with metrics.serve():
                 yield
     finally:
+        task = app.state.migration_task
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
         if topology_store is not None:
             clear_runtime_topology()
 
@@ -242,6 +251,58 @@ async def topology_status():
     if topology_store is not None:
         return topology_store.snapshot()
     return {"generation": ring_generation, "active_shards": sorted(shards), "migration": None}
+
+
+class MigrationRequest(BaseModel):
+    shard_id: str = Field(min_length=1)
+
+
+async def run_seed_copy(store, job, leaders, token):
+    try:
+        async with traced_client(timeout=15.0, trust_env=False,
+                                 headers={"X-Migration-Token": token}) as client:
+            async with asyncio.timeout(900):
+                await MigrationCopy(store, job, leaders, client).run()
+    except asyncio.CancelledError:
+        store.abort_migration(job["id"], "coordinator_shutdown")
+        raise
+    except Exception as exc:
+        # Persist only the error type: do not disclose credentials or record contents.
+        store.abort_migration(job["id"], type(exc).__name__)
+
+
+@app.post("/shards/migrations", status_code=status.HTTP_202_ACCEPTED)
+async def start_migration(request: MigrationRequest, x_migration_token: str | None = Header(default=None)):
+    token = os.getenv("MIGRATION_TOKEN", "")
+    if not token or not x_migration_token or not hmac.compare_digest(token.encode(), x_migration_token.encode()):
+        raise HTTPException(status_code=403, detail="Migration access denied")
+    store = topology_store
+    if store is None:
+        raise HTTPException(status_code=503, detail="Migration requires persistent topology")
+    previous = getattr(app.state, "migration_task", None)
+    if previous is not None and not previous.done():
+        raise HTTPException(status_code=409, detail="Migration already running")
+    candidate = await candidate_ring(request.shard_id)
+    if candidate["status"] != "eligible":
+        raise HTTPException(status_code=409, detail="Candidate is not ready")
+    members = candidate["candidate_shards"]
+    leaders = {}
+    for shard_id in members:
+        group = replica_sets.get(shard_id, {})
+        leader = next((m for m in group.values() if m["role"] == "leader"), None)
+        if leader is None:
+            raise HTTPException(status_code=503, detail="Missing source or destination leader")
+        # Migration credentials must never be forwarded to caller-selected hosts.
+        ports = {"shard-1": 8001, "shard-2": 8002, "shard-3": 8003}
+        if shard_id not in ports or leader["url"] != f"http://{shard_id}:{ports[shard_id]}":
+            raise HTTPException(status_code=409, detail="Untrusted migration leader URL")
+        leaders[shard_id] = leader["url"]
+    try:
+        job = store.begin_migration(uuid.uuid4().hex, members)
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Migration already running or invalid candidate") from None
+    app.state.migration_task = asyncio.create_task(run_seed_copy(store, job, leaders, token))
+    return job
 
 
 @app.post("/tables", status_code=status.HTTP_201_CREATED)
