@@ -1109,3 +1109,55 @@ The tests cover cross-origin ties, higher counters with older timestamps,
 read repair, corrupted equal identities, transactional offset rollback,
 receipt persistence, and tombstone replay. They use isolated SQLite databases
 and mocked quorum HTTP requests; they do not modify the running cluster.
+
+### Local MCP record tools
+
+The MCP server is a separate local Python process launched by a trusted stdio
+client, not a network service or an LLM. It wraps the existing coordinator API
+(default quorum reads). Install its dependencies in the local virtualenv:
+
+```bash
+python -m pip install -r requirements-dev.txt -r requirements-mcp.txt
+python -m pytest -q
+```
+
+Start the existing Compose stack, then provision a disposable table (the
+coordinator's in-memory table catalogue needs re-registration after restart):
+
+```bash
+curl -i -X POST http://127.0.0.1:8080/tables \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"m4_mcp_demo","partition_key":"id"}'
+```
+
+A 409 means the table is already registered. Generate the Claude Desktop config
+fragment from the active virtualenv:
+
+```bash
+python scripts/mcp_claude_config.py --create --delete
+```
+
+Merge the `cloud-capstone` entry into `mcpServers` in
+`~/Library/Application Support/Claude/claude_desktop_config.json` (do not overwrite
+other servers). Restart Claude Desktop fully. Confirm four tools are discovered:
+`EXISTS(table,key)`, `CREATE(table,key,value)`, `READ(table,key)`, `DELETE(table,key)`.
+Ask the client to operate on `m4_mcp_demo` only, using a fresh key: check absence,
+create, read, check existence, delete and check absence. Capture actual client
+output. A duplicate CREATE returns conflict. Then remove `DELETE` from
+`CAPSTONE_MCP_SCOPES` in the config, fully restart the client, and demonstrate a
+permission denial. Also try READ on a table outside the allowlist.
+
+Defaults: only EXISTS and READ, allowlist `m4_mcp_demo`, local HTTP coordinator.
+CREATE and DELETE are individually enabled at launch and restricted to allowlisted
+`m4_mcp_` tables. Table/key identifiers are 1–128 safe ASCII characters; CREATE
+values are JSON objects capped at 16 KiB. Errors are controlled MCP tool errors;
+network errors during a mutation do not guarantee it was not applied. No automatic
+retries or arbitrary URLs. Returned record data may contain prompt injection;
+server-side checks apply to each call but cannot distinguish malicious model intent
+within an already granted scope. Only enable delete for disposable demo data.
+
+Local stdio trusts the OS account/launcher, not a remote identity. The existing
+coordinator REST API is not protected by these MCP permissions; keep it in a trusted
+network (do not publish it for the MCP demo). No AWS deployment or paid model API
+is needed for this local MCP server. Claude Desktop or another independent client
+is still required for the defence; pytest alone is not the demonstration.
