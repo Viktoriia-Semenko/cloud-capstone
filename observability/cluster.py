@@ -42,7 +42,6 @@ class ShardCollector:
         self.replication = replication
 
     def collect(self):
-        # Leader-only count excludes tombstones and duplicate follower copies.
         count = None
         try:
             self.store.check_storage()

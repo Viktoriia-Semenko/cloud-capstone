@@ -73,13 +73,11 @@ class SQLiteStore:
             """
             )
 
-            # Existing M3 events have no trustworthy creation time; keep NULL.
             columns = {row["name"] for row in db.execute("PRAGMA table_info(events)")}
             if "created_at" not in columns:
                 db.execute("ALTER TABLE events ADD COLUMN created_at REAL")
 
-        # Upgrade both tables atomically; integer versions are synthetic order,
-        # not historical wall-clock timestamps. Keep offsets and lag timestamps.
+
         with self._transaction() as db:
             for table in ("records", "events"):
                 columns = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
@@ -93,9 +91,6 @@ class SQLiteStore:
                     (self.origin,),
                 )
 
-            # Integer versions are local counters, not globally unique identities.
-            # A key can return from another owner with the same counter and a
-            # newer LWW identity. Preserve the log sequence and existing offsets.
             for index in db.execute("PRAGMA index_list(events)").fetchall():
                 if index["origin"] == "u" and index["unique"]:
                     columns = [r["name"] for r in db.execute(
@@ -121,7 +116,6 @@ class SQLiteStore:
                         break
 
     def scan_states(self, after: tuple[str, str] | None = None, limit: int = 100):
-        """Keyset pagination, including tombstones; callers must replay concurrent writes."""
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("Invalid scan limit")
         with closing(self._connect()) as db:
@@ -143,7 +137,6 @@ class SQLiteStore:
         }
 
     def import_state(self, table: str, state: dict[str, Any]):
-        """Atomically import a winning state and append a destination-local log entry."""
         key = state["key"]
         if not isinstance(table, str) or not table.strip() or not isinstance(key, str) or not key.strip():
             raise ValueError("Invalid migration table or key")
@@ -159,7 +152,7 @@ class SQLiteStore:
             current = self._state(row, key)
             comparison = compare_states(state, current)
             if comparison <= 0:
-                # Retry after a timeout must still wait for destination durability.
+
                 sequence = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
                 return {"applied": False, "sequence": sequence}
             operation = "DELETE" if deleted else "CREATE" if current["deleted"] else "UPDATE"
@@ -220,7 +213,6 @@ class SQLiteStore:
         return self._state(row, key)
 
     def fence_generation(self, source: int, job_id: str, *, rollback: bool = False):
-        """CAS fence in the same SQLite write lock as client mutations."""
         with self._transaction() as db:
             generation, owner = db.execute("SELECT generation, job_id FROM write_fence WHERE id=1").fetchone()
             if rollback:
@@ -326,7 +318,7 @@ class SQLiteStore:
 
     def read_events(self, after: int = 0, limit: int = 100, *, telemetry: bool = False) -> dict[str, Any]:
         with closing(self._connect()) as db:
-            db.execute("BEGIN")  # One consistent snapshot for page and backlog.
+            db.execute("BEGIN")
             rows = db.execute(
                 "SELECT * FROM events WHERE sequence > ? ORDER BY sequence LIMIT ?",
                 (after, limit),
@@ -371,7 +363,6 @@ class SQLiteStore:
         return result
 
     def check_storage(self) -> None:
-        # Bounded read-only queries; no table scans or synthetic writes.
         with closing(self._connect()) as db:
             db.execute("SELECT record_key FROM records LIMIT 1").fetchone()
             db.execute("SELECT sequence FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
@@ -416,8 +407,6 @@ class SQLiteStore:
                         if receipt["digest"] != self._event_digest(event):
                             raise ValueError("Conflicting replay for applied sequence")
                     else:
-                        # Pre-M4.2 offsets have no receipts. Check the current
-                        # identity for corruption but never reapply old offsets.
                         self._apply_event(db, event, replay_only=True)
                     continue
 
@@ -476,8 +465,6 @@ class SQLiteStore:
 
         state = self._state(row, key)
 
-        # The log sequence must be contiguous, but per-key counters can
-        # differ across origins. A stale valid event still advances the offset.
         comparison = compare_states(event, state)
         if replay_only or comparison <= 0:
             return

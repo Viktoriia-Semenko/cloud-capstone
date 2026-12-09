@@ -1422,3 +1422,9 @@ The shared token and fixed Compose identities are demonstration controls, not a
 complete authenticated data plane. AWS scale profile, provisioning and security
 integration remain future work. Existing AWS two-shard mode is not enabled for
 migration by this patch.
+
+### Milestone 5: latency-driven autoscaling and Ops Agent
+
+See [the local autoscaling and Ops Agent runbook](docs/runbooks/m5-autoscaling-ops.md)
+for production defaults, opt-in host-side execution, real traffic smoke tests,
+model-backed read-only advice, and current validation limitations.

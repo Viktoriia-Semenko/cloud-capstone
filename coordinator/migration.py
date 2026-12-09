@@ -1,4 +1,3 @@
-"""Online seed copy and bounded log replay; never publishes a new ring."""
 import asyncio
 from urllib.parse import quote
 
@@ -47,7 +46,7 @@ class MigrationCopy:
         if not isinstance(table, str) or not table or state.version < 1 or not state.key:
             raise ValueError("Invalid source record")
         target = self.new.get_shard(table, state.key)
-        # Ignore retained copies on non-owners, and do not move unchanged keys.
+
         if self.old.get_shard(table, state.key) != source or source == target:
             return False
         response = await self.client.post(self.leaders[target] + "/internal/migration/import",
@@ -127,15 +126,12 @@ class MigrationCopy:
 
 
 class MigrationFinalize(MigrationCopy):
-    """Finish replay under durable generation fences, verify, then let caller publish."""
     def __init__(self, store, job, leaders, client, groups):
         super().__init__(store, job, leaders, client)
         self.progress = job["progress"]
         self.groups = groups
 
     async def fence(self, rollback=False):
-        # All participants (including a departing or incoming group) advance.
-        # CAS plus job identity prevents delayed commands undoing a later fence.
         async def one(shard):
             response = await self.client.post(self.leaders[shard] + "/internal/migration/fence", json={
                 "source_generation": self.job["source_generation"], "job_id": self.job["id"],

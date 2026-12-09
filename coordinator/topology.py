@@ -1,4 +1,3 @@
-"""Durable coordinator catalogue and routing state (single coordinator process)."""
 import json
 import sqlite3
 from contextlib import contextmanager
@@ -88,7 +87,6 @@ class TopologyStore:
         return job
 
     def prepare_migration(self, job_id, progress):
-        """Seed and bounded replay complete; NOT a cutover or final verification."""
         with self.transaction() as db:
             job = self._running_job(db, job_id)
             job["status"] = "prepared"
@@ -122,7 +120,6 @@ class TopologyStore:
             db.execute("UPDATE topology SET migration=? WHERE id=1", (json.dumps(job),))
 
     def commit_migration(self, job_id):
-        """Publish only a finalizing job whose durable progress reached verification."""
         with self.transaction() as db:
             job = self._running_job(db, job_id)
             if job["status"] != "finalizing" or job["progress"].get("phase") != "verified":
@@ -133,7 +130,6 @@ class TopologyStore:
             return job
 
     def recover_interrupted(self):
-        """Abort an uncommitted copy; source ring remains authoritative. Retry from scratch."""
         with self.transaction() as db:
             state = self._read(db)
             job = state["migration"]

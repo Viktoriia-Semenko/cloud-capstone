@@ -33,8 +33,6 @@ class FollowerReplication:
         self.identity = {"shard_id": shard_id, "replica_id": replica_id}
 
     async def sync_once(self, client: httpx.AsyncClient) -> int:
-        # Invalidate on a failed or incomplete sync, but keep the previous sample
-        # while a normal poll is in progress.
         try:
             return await self._sync_once(client)
         except Exception:
@@ -67,7 +65,6 @@ class FollowerReplication:
         if events:
             await asyncio.to_thread(self.store.apply_events, events)
 
-        # The leader reports backlog after this page; publish only after durable apply.
         lag = page.get("lag")
         self._lag_sample = None
         if isinstance(lag, dict):
