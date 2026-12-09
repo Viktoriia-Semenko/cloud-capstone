@@ -1161,3 +1161,40 @@ coordinator REST API is not protected by these MCP permissions; keep it in a tru
 network (do not publish it for the MCP demo). No AWS deployment or paid model API
 is needed for this local MCP server. Claude Desktop or another independent client
 is still required for the defence; pytest alone is not the demonstration.
+
+## Milestone 5 — Health checks and deployed build identity
+
+The coordinator and every storage replica expose `GET /health`, `GET /ready`
+and `GET /version`. Liveness checks whether the process responds. Coordinator
+readiness retains the M3 initial registration gate (`EXPECTED_SHARDS`); it
+returns 503 until all configured groups are registered. Replica readiness is
+local SQLite readability, not a write test, replication freshness or quorum
+availability. Prometheus `up`, lag and CRUD error metrics remain independent.
+`/replica-sets` reports registered groups separately from `active_shards`, which
+only lists complete groups once the registration gate is satisfied. This is a
+registration-based view, not live membership; dynamic activation is a separate
+rebalancing task. The legacy unconfigured local coordinator mode is unchanged.
+
+`/version` returns `service`, `build_version` and `build_status`; replicas also
+return shard ID, replica ID and role. A full 40-character Git SHA is embedded in
+the image through the `BUILD_REVISION` build argument. Missing or non-SHA values
+report `unknown`; the API version is not used as a deployed build identifier.
+This is source-revision metadata, not a cryptographic attestation or image digest.
+For a meaningful local build identity, commit changes first and build from a clean
+working tree:
+
+```bash
+git status --short
+BUILD_REVISION="$(git rev-parse HEAD)" docker compose up --build -d --force-recreate
+curl -fsS http://localhost:8080/health
+curl -fsS http://localhost:8080/ready
+curl -fsS http://localhost:8080/version
+docker compose exec -T coordinator python - "$(git rev-parse HEAD)" < scripts/verify_m5_actuators.py
+```
+
+The verification script checks all registered members directly on the Compose
+network. The existing AWS bootstrap forwards `CodeRevision` into the build;
+use a full commit SHA (as CI does), not a mutable branch, for a known identity.
+The AWS deployment itself is verified separately. No volumes need to be removed.
+The `/version` response is intentionally limited to build and node identity,
+and never contains credentials, environment dumps or filesystem paths.

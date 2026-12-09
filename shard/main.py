@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sqlite3
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from typing import Any
@@ -12,6 +13,7 @@ from coordinator.quorum import ReplicaState
 from observability.metrics import HttpMetrics, MetricsMiddleware
 from observability.cluster import ShardCollector, registered_collector
 from observability.tracing import TraceMiddleware, traced_client, log_event
+from observability.build_info import build_identity
 from shard.replication import FollowerReplication
 from shard.storage import RecordExists, RecordMissing, SQLiteStore
 from shard.write_quorum import wait_for_write_quorum, write_settings
@@ -135,6 +137,21 @@ def health():
         "replica_id": REPLICA_ID,
         "role": REPLICA_ROLE,
     }
+
+
+@app.get("/ready")
+def ready():
+    try:
+        get_store().check_storage()
+    except sqlite3.Error:
+        raise HTTPException(status_code=503, detail="Local storage unavailable") from None
+    return {"status": "ready"}
+
+
+@app.get("/version")
+def version():
+    return {"service": "shard", "shard_id": SHARD_ID, "replica_id": REPLICA_ID,
+            "role": REPLICA_ROLE, **build_identity()}
 
 
 async def write_mutation(table: str, key: str, operation: str, value=None):

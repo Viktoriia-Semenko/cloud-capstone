@@ -17,7 +17,7 @@ COORDINATOR_DATA = {
 SHARD_DATA = {(method, "/internal" + path) for method, path in COORDINATOR_DATA} | {
     ("GET", "/internal/tables/{table}/records/{key}/state"),
 }
-MONITORING = {"/health", "/ready", "/metrics"}
+MONITORING = {"/health", "/ready", "/metrics", "/version"}
 
 
 class HttpMetrics:

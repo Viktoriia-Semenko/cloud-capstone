@@ -114,7 +114,8 @@ Resources:
 
           printf "WRITE_QUORUM=%s\nREAD_QUORUM=%s\n" '${WriteQuorum}' '${ReadQuorum}' > .env
 
-          docker compose -f compose.aws.yaml up --build -d
+          # CI passes a full commit SHA. A mutable branch is explicitly unknown.
+          BUILD_REVISION='${CodeRevision}' docker compose -f compose.aws.yaml up --build -d
 
           docker compose -f compose.aws.yaml ps
 

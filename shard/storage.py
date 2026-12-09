@@ -252,6 +252,14 @@ class SQLiteStore:
             result["lag"] = lag
         return result
 
+    def check_storage(self) -> None:
+        # Bounded read-only queries; no table scans or synthetic writes.
+        with closing(self._connect()) as db:
+            db.execute("SELECT record_key FROM records LIMIT 1").fetchone()
+            db.execute("SELECT sequence FROM events ORDER BY sequence DESC LIMIT 1").fetchone()
+            if db.execute("SELECT last_offset FROM replication_progress WHERE id=1").fetchone() is None:
+                raise sqlite3.DatabaseError("Missing replication progress")
+
     def live_record_count(self) -> int:
         with closing(self._connect()) as db:
             return db.execute("SELECT COUNT(*) FROM records WHERE deleted=0").fetchone()[0]

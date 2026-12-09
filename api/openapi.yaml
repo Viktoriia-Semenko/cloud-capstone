@@ -155,6 +155,35 @@ paths:
         '422':
           $ref: '#/components/responses/InvalidInput'
 
+  /health:
+    get:
+      summary: Check coordinator liveness (not quorum availability)
+      responses:
+        '200':
+          description: Coordinator process responding
+
+  /version:
+    get:
+      summary: Inspect deployed build identity
+      responses:
+        '200':
+          description: Embedded source revision or explicitly unknown
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [service, build_version, build_status]
+                properties:
+                  service:
+                    type: string
+                    enum: [coordinator]
+                  build_version:
+                    type: string
+                    example: unknown
+                  build_status:
+                    type: string
+                    enum: [known, unknown]
+
   /ready:
     get:
       summary: Check initial replica-set registration readiness

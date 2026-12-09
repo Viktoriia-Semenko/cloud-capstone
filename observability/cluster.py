@@ -1,4 +1,3 @@
-"""Scrape-time health and storage metrics. Unknown values are NaN, never zero."""
 import sqlite3
 from contextlib import contextmanager
 
@@ -36,10 +35,9 @@ class ShardCollector:
         # Leader-only count excludes tombstones and duplicate follower copies.
         count = None
         try:
+            self.store.check_storage()
             if self.role == "leader":
                 count = self.store.live_record_count()
-            else:
-                self.store.replication_offset()
             storage_ready = 1
         except sqlite3.Error:
             storage_ready = 0

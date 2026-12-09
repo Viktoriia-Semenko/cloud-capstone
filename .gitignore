@@ -6,3 +6,4 @@ __pycache__/
 /benchmark/results/*_smoke/
 /benchmark/results
 /data/
+.build-revision

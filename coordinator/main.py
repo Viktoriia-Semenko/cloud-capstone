@@ -10,6 +10,7 @@ from coordinator.quorum import QuorumConfig, read_quorum
 from observability.metrics import HttpMetrics, MetricsMiddleware
 from observability.cluster import CoordinatorCollector, registered_collector
 from observability.tracing import TraceMiddleware, traced_client
+from observability.build_info import build_identity
 
 
 QUORUM = QuorumConfig.from_env()
@@ -111,6 +112,10 @@ async def ready():
 async def list_replica_sets():
     return {
         "logical_shards": len(replica_sets),
+        "active_shards": sorted(
+            shard_id for shard_id in shards
+            if topology_ready() and len(replica_sets.get(shard_id, {})) == 3
+        ),
         "registered_replicas": sum(len(group) for group in replica_sets.values()),
         "hash_positions": hash_ring.position_count,
         "replica_sets": {key: list(group.values()) for key, group in sorted(replica_sets.items())},
@@ -123,6 +128,11 @@ def health():
         "status": "ok",
         "service": "coordinator",
     }
+
+
+@app.get("/version")
+def version():
+    return {"service": "coordinator", **build_identity()}
 
 
 @app.post("/tables", status_code=status.HTTP_201_CREATED)
