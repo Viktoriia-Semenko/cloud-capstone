@@ -186,7 +186,7 @@ paths:
 
   /ready:
     get:
-      summary: Check initial replica-set registration readiness
+      summary: Check active replica-set registration readiness
       responses:
         '200':
           description: Configured replica sets registered
@@ -232,9 +232,16 @@ paths:
         '503':
           description: Initial topology not registered
 
+  /shards/topology:
+    get:
+      summary: Inspect persisted routing generation and latest migration state
+      responses:
+        '200':
+          description: Active membership and migration status (null before first job)
+
   /replica-sets:
     get:
-      summary: Inspect logical shard membership and hash ring size
+      summary: Inspect registered logical shard membership, ring generation and size
       responses:
         '200':
           description: Registered replica topology

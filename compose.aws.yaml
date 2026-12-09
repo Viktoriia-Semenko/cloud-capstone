@@ -17,9 +17,12 @@ services:
       - "8000"
     environment:
       METRICS_PORT: "9100"
+      COORDINATOR_DB_PATH: /data/coordinator.sqlite3
       EXPECTED_SHARDS: shard-1,shard-2
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       READ_QUORUM: "${READ_QUORUM:-3}"
+    volumes:
+      - coordinator-data:/data
     ports:
       - "8080:8000"
     restart: unless-stopped
@@ -218,6 +221,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  coordinator-data:
   alertmanager-data:
   grafana-data:
   prometheus-data:

@@ -7,6 +7,7 @@ from typing import Any, Literal
 from fastapi import FastAPI, HTTPException, status, Response
 from pydantic import AnyHttpUrl, BaseModel, Field, field_validator
 from coordinator.hash_ring import ConsistentHashRing
+from coordinator.topology import TopologyStore
 from coordinator.quorum import QuorumConfig, read_quorum
 from observability.metrics import HttpMetrics, MetricsMiddleware
 from observability.cluster import CoordinatorCollector, registered_collector
@@ -21,9 +22,14 @@ metrics = HttpMetrics("coordinator")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    with registered_collector(metrics.registry, CoordinatorCollector(topology_ready)):
-        with metrics.serve():
-            yield
+    initialise_topology()
+    try:
+        with registered_collector(metrics.registry, CoordinatorCollector(topology_ready)):
+            with metrics.serve():
+                yield
+    finally:
+        if topology_store is not None:
+            clear_runtime_topology()
 
 
 app = FastAPI(
@@ -41,6 +47,41 @@ shards: dict[str, str] = {}
 replica_sets: dict[str, dict[str, dict[str, str]]] = {}
 hash_ring = ConsistentHashRing(virtual_nodes=100)
 read_positions: dict[str, int] = {}
+topology_store: TopologyStore | None = None
+active_membership: set[str] = set()
+ring_generation = 1
+
+
+def clear_runtime_topology():
+    global topology_store, ring_generation
+    topology_store = None
+    active_membership.clear()
+    for mapping in (tables, records, shards, replica_sets, read_positions):
+        mapping.clear()
+    hash_ring.clear()
+    ring_generation = 1
+
+
+def initialise_topology():
+    global topology_store, ring_generation
+    path = os.getenv("COORDINATOR_DB_PATH")
+    if not path:
+        return
+    clear_runtime_topology()
+    store = TopologyStore(path, expected_shards(), expected_shards() | staged_shards())
+    store.recover_interrupted()
+    state, catalogue, members = store.load()
+    active_membership.update(state["active_shards"])
+    ring_generation = state["generation"]
+    tables.update(catalogue)
+    records.update({name: {} for name in catalogue})
+    for member in members:
+        replica_sets.setdefault(member["shard_id"], {})[member["replica_id"]] = member
+        if member["role"] == "leader" and member["shard_id"] in active_membership:
+            shards[member["shard_id"]] = member["url"]
+    for shard_id in sorted(active_membership):
+        hash_ring.add_shard(shard_id)
+    topology_store = store
 
 
 class TableDefinition(BaseModel):
@@ -105,7 +146,7 @@ def staged_member_url(shard_id: str, replica_id: str, role: str) -> str | None:
 
 
 def topology_ready() -> bool:
-    expected = expected_shards()
+    expected = active_membership if topology_store is not None else expected_shards()
     return not expected or all(
         shard_id in shards
         and len(replica_sets.get(shard_id, {})) >= 3
@@ -128,11 +169,12 @@ async def ready():
 async def list_replica_sets():
     return {
         "logical_shards": len(replica_sets),
+        "ring_generation": ring_generation,
         "active_shards": sorted(
             shard_id for shard_id in shards
             if topology_ready() and len(replica_sets.get(shard_id, {})) == 3
         ),
-        "pending_shards": sorted((set(replica_sets) & staged_shards()) - set(shards)),
+        "pending_shards": sorted(set(replica_sets) - active_membership if topology_store is not None else (set(replica_sets) & staged_shards()) - set(shards)),
         "registered_replicas": sum(len(group) for group in replica_sets.values()),
         "hash_positions": hash_ring.position_count,
         "replica_sets": {key: list(group.values()) for key, group in sorted(replica_sets.items())},
@@ -142,7 +184,7 @@ async def list_replica_sets():
 @app.get("/shards/candidate/{shard_id}")
 async def candidate_ring(shard_id: str):
     """Preview membership only; never mutate the active routing ring."""
-    if shard_id not in staged_shards():
+    if shard_id not in staged_shards() or shard_id in active_membership:
         raise HTTPException(status_code=404, detail="Unknown staged shard")
     require_topology()
     group = list(replica_sets.get(shard_id, {}).values())
@@ -195,14 +237,23 @@ def version():
     return {"service": "coordinator", **build_identity()}
 
 
+@app.get("/shards/topology")
+async def topology_status():
+    if topology_store is not None:
+        return topology_store.snapshot()
+    return {"generation": ring_generation, "active_shards": sorted(shards), "migration": None}
+
+
 @app.post("/tables", status_code=status.HTTP_201_CREATED)
-def register_table(table: TableDefinition):
+async def register_table(table: TableDefinition):
     if table.name in tables:
         raise HTTPException(
             status_code=409,
             detail="Table already exists",
         )
 
+    if topology_store is not None and not topology_store.add_table(table.name, table.partition_key):
+        raise HTTPException(status_code=409, detail="Table already exists")
     tables[table.name] = table.model_dump()
     records[table.name] = {}
 
@@ -639,8 +690,11 @@ async def register_shard(shard: ShardRegistration, response: Response):
             replica["role"] == "follower" for replica in group.values()) >= 2):
         raise HTTPException(status_code=409, detail="Replica set is full")
 
+    if topology_store is not None:
+        topology_store.add_member(member)
     replica_sets.setdefault(shard.shard_id, {})[replica_id] = member
-    if shard.role == "leader" and not pending:
+    is_active = shard.shard_id in active_membership if topology_store is not None else not pending
+    if shard.role == "leader" and is_active:
         shards[shard.shard_id] = shard_url
         hash_ring.add_shard(shard.shard_id)
     return member

@@ -1265,3 +1265,34 @@ mixed-version upgrade. Keep volumes and back up important data before upgrading.
 
 Run `python -m pytest tests/test_migration_storage.py -v` to exercise scans,
 metadata preservation, tombstones, idempotency, atomicity and access control.
+
+### M5 — Persistent coordinator topology (step 10b)
+
+`COORDINATOR_DB_PATH=/data/coordinator.sqlite3` enables the durable catalogue,
+registered replica identities and ring generation on the `coordinator-data`
+volume in both Compose configurations. The initial configured groups seed a
+fresh database; a saved generation takes precedence on restart. An incompatible
+configured shard allowlist fails startup rather than silently reverting routing.
+The coordinator remains single-process; this is not a replicated control plane.
+
+`GET /shards/topology` reports the active generation, membership and latest
+migration state. `GET /replica-sets` includes `ring_generation`. The SQLite
+transaction changes the generation and migration status together. A copying job
+found on startup is marked aborted, retaining its progress for diagnosis and
+leaving the source ring authoritative. A later worker will retry from scratch.
+There is no migration-start or commit HTTP endpoint in this step. The internal
+commit method must only be called by the future fenced, verified worker.
+
+Replica registrations are restored as known identities, not as evidence that
+nodes are healthy now. `/ready` still checks registration completeness; actual
+replica health and quorum success are separate. All new table definitions are
+persisted before acknowledgement; old definitions lost before this upgrade cannot
+be recovered automatically from record keys (the original partition key is not
+stored on shards). Re-register an old table with its original partition key if
+needed. No shard data is removed by this upgrade.
+
+Verify locally with `pytest tests/test_persistent_topology.py -v`. With the
+scale profile running and the migration token still exported, create a fresh
+table and record, restart only the coordinator (`docker compose --profile scale
+restart coordinator`), then repeat the record read and inspect `/shards/topology`.
+Do not remove volumes. The active generation stays at 1 in this step.
