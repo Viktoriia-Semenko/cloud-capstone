@@ -51,6 +51,7 @@ services:
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-1
       REPLICA_ID: shard-1-leader
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:-}"
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       FOLLOWER_URLS: http://shard-1-follower-1:8001,http://shard-1-follower-2:8001
       REPLICA_ROLE: leader
@@ -81,6 +82,7 @@ services:
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-2
       REPLICA_ID: shard-2-leader
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:-}"
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       FOLLOWER_URLS: http://shard-2-follower-1:8002,http://shard-2-follower-2:8002
       REPLICA_ROLE: leader
@@ -188,6 +190,7 @@ services:
       SHARD_DB_PATH: /data/replica.sqlite3
       SHARD_ID: shard-3
       REPLICA_ID: shard-3-leader
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:-}"
       WRITE_QUORUM: "${WRITE_QUORUM:-1}"
       FOLLOWER_URLS: http://shard-3-follower-1:8003,http://shard-3-follower-2:8003
       REPLICA_ROLE: leader

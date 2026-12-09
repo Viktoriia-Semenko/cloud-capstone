@@ -47,8 +47,7 @@ class SQLiteStore:
                     operation TEXT NOT NULL CHECK(operation IN ('CREATE','UPDATE','DELETE')),
                     value_json TEXT,
                     version INTEGER NOT NULL CHECK(version > 0),
-                    created_at REAL,
-                    UNIQUE(table_name, record_key, version)
+                    created_at REAL
                 );
                 CREATE TABLE IF NOT EXISTS replication_progress (
                     id INTEGER PRIMARY KEY CHECK(id = 1),
@@ -82,6 +81,84 @@ class SQLiteStore:
                     "WHERE timestamp_ns IS NULL AND origin IS NULL AND timestamp_legacy IS NULL",
                     (self.origin,),
                 )
+
+            # Integer versions are local counters, not globally unique identities.
+            # A key can return from another owner with the same counter and a
+            # newer LWW identity. Preserve the log sequence and existing offsets.
+            for index in db.execute("PRAGMA index_list(events)").fetchall():
+                if index["origin"] == "u" and index["unique"]:
+                    columns = [r["name"] for r in db.execute(
+                        "SELECT name FROM pragma_index_info(?)", (index["name"],)
+                    )]
+                    if columns == ["table_name", "record_key", "version"]:
+                        db.execute("ALTER TABLE events RENAME TO events_before_migration")
+                        db.execute("""
+                            CREATE TABLE events (
+                                sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                                table_name TEXT NOT NULL, record_key TEXT NOT NULL,
+                                operation TEXT NOT NULL CHECK(operation IN ('CREATE','UPDATE','DELETE')),
+                                value_json TEXT, version INTEGER NOT NULL CHECK(version > 0),
+                                created_at REAL, timestamp_ns INTEGER, origin TEXT,
+                                timestamp_legacy INTEGER
+                            )
+                        """)
+                        fields = ("sequence, table_name, record_key, operation, value_json, version, "
+                                  "created_at, timestamp_ns, origin, timestamp_legacy")
+                        db.execute(f"INSERT INTO events({fields}) SELECT {fields} "
+                                   "FROM events_before_migration ORDER BY sequence")
+                        db.execute("DROP TABLE events_before_migration")
+                        break
+
+    def scan_states(self, after: tuple[str, str] | None = None, limit: int = 100):
+        """Keyset pagination, including tombstones; callers must replay concurrent writes."""
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("Invalid scan limit")
+        with closing(self._connect()) as db:
+            if after is None:
+                rows = db.execute(
+                    "SELECT * FROM records ORDER BY table_name, record_key LIMIT ?", (limit + 1,)
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT * FROM records WHERE (table_name, record_key) > (?, ?) "
+                    "ORDER BY table_name, record_key LIMIT ?", (*after, limit + 1)
+                ).fetchall()
+        page = rows[:limit]
+        return {
+            "records": [{"table": row["table_name"], **self._state(row, row["record_key"])}
+                        for row in page],
+            "next_cursor": ([page[-1]["table_name"], page[-1]["record_key"]]
+                            if len(rows) > limit else None),
+        }
+
+    def import_state(self, table: str, state: dict[str, Any]):
+        """Atomically import a winning state and append a destination-local log entry."""
+        key = state["key"]
+        if not isinstance(table, str) or not table.strip() or not isinstance(key, str) or not key.strip():
+            raise ValueError("Invalid migration table or key")
+        if type(state["version"]) is not int or not 1 <= state["version"] <= MAX_TIMESTAMP:
+            raise ValueError("Invalid migration version")
+        timestamp, origin, legacy = validate_timestamp(state)
+        deleted, value = state["deleted"], state["value"]
+        if type(deleted) is not bool or (deleted and value is not None) or (not deleted and not isinstance(value, dict)):
+            raise ValueError("Invalid migration value")
+        payload = None if deleted else canonical_json(value)
+        with self._transaction() as db:
+            row = db.execute("SELECT * FROM records WHERE table_name=? AND record_key=?", (table, key)).fetchone()
+            current = self._state(row, key)
+            comparison = compare_states(state, current)
+            if comparison <= 0:
+                # Retry after a timeout must still wait for destination durability.
+                sequence = db.execute("SELECT COALESCE(MAX(sequence), 0) FROM events").fetchone()[0]
+                return {"applied": False, "sequence": sequence}
+            operation = "DELETE" if deleted else "CREATE" if current["deleted"] else "UPDATE"
+            self._apply_event(db, {**state, "table": table, "operation": operation})
+            cursor = db.execute("""
+                INSERT INTO events(table_name, record_key, operation, value_json, version, created_at,
+                                   timestamp_ns, origin, timestamp_legacy)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (table, key, operation, payload, state["version"], time.time(), timestamp, origin, int(legacy)))
+            return {"applied": True, "sequence": cursor.lastrowid}
 
     def _connect(self):
         db = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)

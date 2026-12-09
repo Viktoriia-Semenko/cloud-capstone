@@ -1233,3 +1233,35 @@ belong to subsequent steps. Until then registration is in memory and a
 coordinator restart requires re-registration; Prometheus still monitors the
 original seven nodes. The fixed DNS allowlist is not authentication; use a
 trusted network, and never expose the registration API to untrusted clients.
+
+### M5 — migration storage primitives (Step 10a)
+
+This stage does not activate a new ring or migrate production data. Leaders expose
+`GET /internal/migration/scan` with bounded keyset pagination (`after_table`,
+`after_key`, `limit`) including tombstones, and `POST /internal/migration/import`
+with `{ "table": "...", "state": { ... replica state ... } }`. Both require
+`X-Migration-Token` matching the non-empty `MIGRATION_TOKEN` environment variable;
+without a configured token both endpoints deny access. Local Compose passes the
+variable to leaders. Do not commit or expose the token. AWS migration credentials
+and orchestration will be configured separately. This protects the new endpoints,
+not the pre-existing internal REST API.
+
+An import preserves the incoming timestamp, origin, legacy marker and counter,
+uses the same LWW comparator as replication and appends a destination-local log
+sequence in the same SQLite transaction. A stale or repeated import is a no-op;
+conflicting identical identities fail. Every successful import response waits for
+both followers to acknowledge at least the returned sequence (W=3, independently
+of the normal write quorum). A timeout may leave a durable local import; retrying
+waits for replication again. Final migration verification must compare states on
+all destination replicas before publishing the new ring. Pages are not a global
+snapshot; the coordinator must capture/replay source log watermarks in the next
+stage. Source records remain untouched.
+
+The old unique `(table_name, record_key, version)` constraint on the events table
+is removed transactionally during startup because integer counters can collide
+across origins; log sequence numbers and follower offsets are preserved. This
+schema upgrade is intended for the existing capstone schema and is not a rolling
+mixed-version upgrade. Keep volumes and back up important data before upgrading.
+
+Run `python -m pytest tests/test_migration_storage.py -v` to exercise scans,
+metadata preservation, tombstones, idempotency, atomicity and access control.

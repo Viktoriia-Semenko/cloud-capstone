@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import os
 import sqlite3
 from contextlib import asynccontextmanager, suppress
@@ -6,7 +7,7 @@ from functools import lru_cache
 from typing import Any
 
 import httpx
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 
 from coordinator.quorum import ReplicaState
@@ -268,3 +269,38 @@ def replication_status():
         "startup_offset": replication.startup_offset if replication else None,
         "last_error": replication.last_error if replication else None,
     }
+
+
+def require_migration_access(x_migration_token: str | None = Header(default=None)):
+    require_leader()
+    token = os.getenv("MIGRATION_TOKEN", "")
+    if not token or not x_migration_token or not hmac.compare_digest(token.encode(), x_migration_token.encode()):
+        raise HTTPException(status_code=403, detail="Migration access denied")
+
+
+class MigrationImport(BaseModel):
+    table: str = Field(min_length=1)
+    state: ReplicaState
+
+
+@app.get("/internal/migration/scan", dependencies=[Depends(require_migration_access)])
+def migration_scan(after_table: str | None = None, after_key: str | None = None,
+                   limit: int = Query(100, ge=1, le=1000)):
+    if (after_table is None) != (after_key is None):
+        raise HTTPException(status_code=422, detail="Both cursor fields are required")
+    after = (after_table, after_key) if after_table is not None else None
+    return get_store().scan_states(after, limit)
+
+
+@app.post("/internal/migration/import", dependencies=[Depends(require_migration_access)])
+async def migration_import(request: MigrationImport):
+    try:
+        _, urls, timeout = write_settings()
+        if len(set(url.rstrip("/") for url in urls)) != 2:
+            raise HTTPException(status_code=503, detail="Migration requires two configured followers")
+        result = await asyncio.to_thread(get_store().import_state, request.table, request.state.model_dump())
+    except ValueError:
+        raise HTTPException(status_code=409, detail="Invalid or conflicting migration state") from None
+    if not await wait_for_write_quorum(result["sequence"], REPLICA_ID, 3, urls, timeout):
+        raise HTTPException(status_code=503, detail="Migration durability unconfirmed; retry safely")
+    return result
