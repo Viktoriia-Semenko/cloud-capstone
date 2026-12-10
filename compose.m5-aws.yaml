@@ -1,0 +1,37 @@
+services:
+  coordinator:
+    environment:
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:?MIGRATION_TOKEN required}"
+    restart: unless-stopped
+  shard-1:
+    environment:
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:?MIGRATION_TOKEN required}"
+    restart: unless-stopped
+  shard-2:
+    environment:
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:?MIGRATION_TOKEN required}"
+    restart: unless-stopped
+  shard-1-follower-1:
+    restart: unless-stopped
+  shard-1-follower-2:
+    restart: unless-stopped
+  shard-2-follower-1:
+    restart: unless-stopped
+  shard-2-follower-2:
+    restart: unless-stopped
+  shard-3:
+    environment:
+      MIGRATION_TOKEN: "${MIGRATION_TOKEN:?MIGRATION_TOKEN required}"
+    restart: unless-stopped
+  shard-3-follower-1:
+    restart: unless-stopped
+  shard-3-follower-2:
+    restart: unless-stopped
+  prometheus:
+    restart: unless-stopped
+  alertmanager:
+    restart: unless-stopped
+  grafana:
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD required}"
+    restart: unless-stopped

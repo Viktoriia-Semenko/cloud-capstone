@@ -1,0 +1,41 @@
+name: Milestone 5 CD
+on:
+  workflow_dispatch:
+    inputs:
+      allowed_client_cidr:
+        description: Public IPv4 address with /32
+        required: true
+        type: string
+      key_name:
+        description: Existing EC2 key pair name in us-east-1 (not the private key)
+        required: true
+        type: string
+      instance_type:
+        description: EC2 host size (match benchmark baseline when feasible)
+        type: choice
+        options: [t3.medium, t3.small]
+        default: t3.medium
+permissions:
+  contents: read
+concurrency:
+  group: capstone-aws-deployment
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+      - name: Create isolated M5 stack and await verified bootstrap
+        env:
+          CLIENT_CIDR: ${{ inputs.allowed_client_cidr }}
+          KEY_NAME: ${{ inputs.key_name }}
+          INSTANCE_TYPE: ${{ inputs.instance_type }}
+        run: bash scripts/deploy_m5.sh "$CLIENT_CIDR" "$GITHUB_SHA" "$KEY_NAME" "$INSTANCE_TYPE"

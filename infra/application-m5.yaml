@@ -1,0 +1,125 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Capstone M5 - single EC2 host with staged logical replica group
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetId:
+    Type: AWS::EC2::Subnet::Id
+  AllowedClientCidr:
+    Type: String
+    AllowedPattern: '^([0-9]{1,3}\.){3}[0-9]{1,3}/32$'
+    Description: Operator public IPv4 /32 for SSH and demo API
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+  InstanceType:
+    Type: String
+    Default: t3.medium
+    AllowedValues: [t3.small, t3.medium]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  CodeRevision:
+    Type: String
+    AllowedPattern: '^[0-9a-f]{40}$'
+    Description: Immutable Git commit SHA
+Resources:
+  AppSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Capstone M5 demo API and operator SSH only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: !Ref AllowedClientCidr
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: !Ref AllowedClientCidr
+  ApplicationInstance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Count: 1
+        Timeout: PT25M
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyName
+      MetadataOptions:
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      NetworkInterfaces:
+        - DeviceIndex: '0'
+          AssociatePublicIpAddress: true
+          DeleteOnTermination: true
+          SubnetId: !Ref PublicSubnetId
+          GroupSet: [!Ref AppSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 24
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-instance'
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+          exec > >(tee -a /var/log/capstone-bootstrap.log) 2>&1
+          dnf install -y aws-cfn-bootstrap
+          signal_exit() {
+            rc=$?
+            trap - EXIT
+            /opt/aws/bin/cfn-signal -e "$rc" --stack '${AWS::StackName}' --resource ApplicationInstance --region '${AWS::Region}' || exit 1
+            exit "$rc"
+          }
+          trap signal_exit EXIT
+          dnf install -y docker tar gzip python3.11 python3.11-pip
+          systemctl enable --now docker
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          chmod 755 /usr/local/lib/docker/cli-plugins
+          curl -fL --retry 3 https://github.com/docker/compose/releases/download/v5.6.1/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod 755 /usr/local/lib/docker/cli-plugins/docker-compose
+          curl -fL --retry 3 https://github.com/docker/buildx/releases/download/v0.20.1/buildx-v0.20.1.linux-amd64 -o /usr/local/lib/docker/cli-plugins/docker-buildx
+          chmod 755 /usr/local/lib/docker/cli-plugins/docker-buildx
+          docker compose version
+          docker buildx version
+          mkdir -p /opt/cloud-capstone
+          cd /opt/cloud-capstone
+          curl -fL --retry 3 https://github.com/Viktoriia-Semenko/cloud-capstone/archive/${CodeRevision}.tar.gz -o /tmp/cloud-capstone.tar.gz
+          tar -xzf /tmp/cloud-capstone.tar.gz --strip-components=1
+          chmod -R a+rX monitoring
+          rm /tmp/cloud-capstone.tar.gz
+          # Generate secrets on the host, never in UserData or GitHub logs.
+          python3.11 - <<'PY'
+          import secrets
+          from pathlib import Path
+          p = Path('.env')
+          with p.open('x') as f:
+              f.write('COMPOSE_FILE=compose.yaml:compose.m5-aws.yaml\n')
+              f.write('COMPOSE_PROJECT_NAME=cloud-capstone\n')
+              f.write('BUILD_REVISION=${CodeRevision}\nWRITE_QUORUM=1\nREAD_QUORUM=3\n')
+              f.write('MIGRATION_TOKEN=' + secrets.token_hex(32) + '\n')
+              f.write('GRAFANA_ADMIN_PASSWORD=' + secrets.token_hex(24) + '\n')
+          p.chmod(0o600)
+          PY
+          python3.11 -m venv .venv
+          .venv/bin/python -m pip install --no-cache-dir -r requirements.txt
+          docker compose up --build -d
+          bash scripts/verify_m5_deployment.sh '${CodeRevision}' 2
+          echo 'M5 bootstrap verified'
+Outputs:
+  InstanceId:
+    Value: !Ref ApplicationInstance
+  PublicIp:
+    Value: !GetAtt ApplicationInstance.PublicIp
+  CoordinatorURL:
+    Value: !Sub 'http://${ApplicationInstance.PublicIp}:8080'
+  BuildRevision:
+    Value: !Ref CodeRevision
