@@ -836,101 +836,45 @@ Inspect the comparison and add an interpretation based on the measured results. 
 
 # Milestone 4 — Monitoring and handling failures
 
-## Task 1.1 — HTTP metrics collection
+M4 adds observability, timestamp-based conflict resolution and a scoped MCP interface to the replicated store. The monitoring stack has been verified locally and on the M5 AWS deployment; the MCP tools were demonstrated locally using Claude Desktop.
 
-The coordinator and each of the six replicas expose Prometheus metrics on an
-internal HTTP listener (`METRICS_PORT=9100`). The public coordinator API does not
-serve metrics. Both Compose configurations run Prometheus with a five-second
-scrape interval and seven static targets; the local configuration publishes the
-Prometheus UI on loopback only, while the AWS configuration has no published
-monitoring ports. Metrics history is stored in a named volume (seven days or
-256 MB of retained blocks, whichever limit is reached first).
+## 1. Metrics and dashboards
 
-- `capstone_http_requests_total`: completed requests, including client errors.
-- `capstone_http_server_errors_total`: requests returning 5xx.
-- `capstone_http_request_duration_seconds`: histogram of elapsed time in seconds,
-  including boundaries at 0.25, 0.5 and 1 second.
+The coordinator and each replica expose Prometheus metrics on a separate internal listener (`METRICS_PORT=9100`). Prometheus scrapes every five seconds. Grafana is provisioned automatically from `monitoring/grafana/` and queries Prometheus. The main dashboard shows:
 
-Labels use service, configured shard/replica IDs, route template, HTTP method,
-traffic category and status class. Raw URLs, keys and payloads are never labels.
-The `crud` category covers record operations (including EXISTS and shard state
-reads for quorum); health, table registration, administration, log polling and
-read repair are separate. The coordinator is the client-facing SLI; replica
-metrics describe internal traffic and must not be added to client throughput.
+| Signal | Purpose |
+| --- | --- |
+| CRUD p50, p95, p99 | Typical and tail latency, separately for coordinator and replicas |
+| CRUD request throughput | Client-facing rate at the coordinator and internal traffic at replicas |
+| Server/client error rates | Distinguish service failures (5xx) from client outcomes |
+| Expected, reachable and unavailable nodes | Detect missing active members and inspect readiness |
+| Replication lag (events and seconds) | Observe follower progress and stale/missing telemetry |
+| Logical live keys and physical copies | Observe ownership balance, retained copies and migration effects |
+| Availability and latency SLIs | Evaluate initial service objectives over the observed 24-hour window |
 
-### Local verification
+The main metric families are `capstone_http_requests_total`, `capstone_http_server_errors_total`, `capstone_http_request_duration_seconds`, replication lag/validity gauges and `capstone_shard_owned_live_records`. Labels use bounded route templates and configured identities rather than raw keys, values or trace IDs. The `crud` traffic category separates data operations from health, registration, replication and administrative traffic. Shard throughput is not added to coordinator throughput: internal fan-out is not additional client work.
 
-```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest -q
-docker compose config --quiet
-docker compose up --build -d
-docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
-curl -fsS http://localhost:8080/ready
-```
+The initial SLOs for W=1/R=3 are 99% of eligible CRUD requests avoiding server-side 5xx and 99% completing within 500 ms at the coordinator, measured over an observed 24-hour window. Semantic 404/409 responses are eligible outcomes; validation and other client errors are excluded. These are server-side objectives, not an external uptime guarantee. No observations or stale samples mean unknown, not success. The follower's replication age is calculated by the leader for its oldest unapplied event, avoiding cross-host clock subtraction; missing/expired telemetry is not interpreted as zero lag.
 
-Wait for readiness and open `http://127.0.0.1:9090/targets`. All seven targets
-should be UP. Generate traffic using a unique table (no existing data is changed):
+See [ADR-012](docs/adr/ADR-012-observability-metrics.md) and [ADR-013](docs/adr/ADR-013-service-level-objectives.md).
 
-```bash
-TABLE="m4_metrics_$(date +%s)"
-curl -fsS -X POST http://localhost:8080/tables \
-  -H 'Content-Type: application/json' \
-  -d "{\"name\":\"$TABLE\",\"partition_key\":\"id\"}"
+### Dashboard evidence
 
-sleep 10
-curl -fsS -X POST "http://localhost:8080/tables/$TABLE/records" \
-  -H 'Content-Type: application/json' -d '{"key":"demo","value":{"n":1}}'
-for i in $(seq 1 20); do
-  curl -fsS "http://localhost:8080/tables/$TABLE/records/demo" >/dev/null
-done
+The AWS dashboard displayed live coordinator and replica traffic, latency and health. The initial two-shard cluster had seven reachable targets; the three-shard topology had ten. A stopped follower was detected as unavailable and its restart restored the cluster to seven reachable targets in the two-shard test.
 
-curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:8080/tables/$TABLE/records/missing"
-sleep 10
-```
+*Evidence to insert — Grafana dashboard under load: latency, throughput, SLIs and cluster health.*
 
-In the Prometheus query UI, run the following expressions (the one-minute window
-means traffic will eventually age out). Replace `0.99` with `0.50` or `0.95` for
-p50/p95. Histogram estimates are in seconds; multiply by 1000 for milliseconds.
+![alt text](<Screenshot 2026-12-09 at 19.26.26.png>)
 
-```promql
-histogram_quantile(0.99, sum by (service, le) (rate(capstone_http_request_duration_seconds_bucket{traffic="crud"}[1m])))
-sum by (service) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
-sum by (service) (rate(capstone_http_server_errors_total{traffic="crud"}[1m])) / sum by (service) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
-sum by (service, status_class) (rate(capstone_http_requests_total{traffic="crud"}[1m]))
-up{job=~"capstone-.*"}
-```
+*Evidence to insert — Grafana showing one unavailable follower during the controlled failure.*
 
-For per-replica diagnosis add `shard_id, replica_id` to the relevant grouping.
-A zero denominator indicates no eligible traffic: the ratio/percentile is
-undefined, not an achieved SLO. Static target inventory preserves `up=0` for
-unavailable nodes. Replication lag, record counts, readiness telemetry, Grafana,
-alert rules and JSON trace correlation are implemented in subsequent steps.
+![alt text](<Screenshot 2026-12-09 at 19.26.43.png>)
 
-The metrics listener is enabled by Compose; direct Python runs can opt in via
-`METRICS_PORT`. The implementation assumes one Uvicorn process per container,
-consistent with the existing deployment. AWS verification is still required.
+## 2. Structured logs and request correlation
 
-### Structured logs and request correlation
+Coordinator and replica request logs are single-line JSON with UTC timestamp, level, event, service, shard/replica identity, route template, HTTP method, status, duration and `trace_id`. An accepted `X-Trace-ID` is a non-zero 32-character lowercase hexadecimal identifier; absent or invalid IDs are replaced. The response returns the trace ID and the internal HTTP client propagates it through quorum reads, writes and repair. Follower polling has its own trace context. Request payloads, keys and secrets are excluded from application logs. This is correlation, not complete distributed span tracing.
 
-Coordinator and shard HTTP request logs are single-line JSON. They contain UTC
-`timestamp`, `level`, `event`, `service`, `shard_id`, `replica_id`, `trace_id`,
-route template, HTTP method, status and `duration_ms`. A valid `X-Trace-ID` is a
-non-zero 32-character lowercase hexadecimal string; missing, invalid or repeated
-headers are replaced with a generated ID. Responses return the accepted ID.
-The internal HTTP client propagates it through fan-out, quorum calls and read
-repair. A follower poll starts its own trace context; applied batches, retry and
-recovery events can be correlated with the leader's replication-log request.
-This is request correlation, not full distributed span tracing or authentication.
-Application logs omit keys, values, credentials, raw paths and exception messages.
-Uvicorn access logging is disabled in Compose and the image default, and HTTPX
-INFO URL logging is suppressed. Uvicorn lifecycle messages remain ordinary text.
-For unexpected request exceptions before response start the client gets a generic
-500 and a trace ID; the log records the exception class only. Failures after
-response start are still propagated to the server.
-
-Verify after `docker compose up --build -d --force-recreate` (the coordinator's
-in-memory table catalogue is reset on restart, so create a fresh demo table):
+Verify on a running local cluster with a disposable table:
 
 ```bash
 TABLE="m4_trace_$(date +%s)"
@@ -945,486 +889,412 @@ curl -i -H "X-Trace-ID: $TRACE" \
 docker compose logs --since 5m --no-color | grep "$TRACE"
 ```
 
-The read response should include `X-Trace-ID`; under W=1/R=3 a successful strict
-read should produce a coordinator log and three replica logs for the same ID.
-An invalid ID (`X-Trace-ID: invalid`) should return a newly generated ID. Logs
-can be inspected with `docker compose logs --since 1m --no-color`; routine
-replication polling produces frequent entries. Do not store sensitive values in
-trace headers. Trace IDs are not Prometheus labels.
+## 3. Alerting and controlled recovery
 
-### M4 — Grafana dashboard (Task 1.3)
+Prometheus evaluates [alert rules](monitoring/rules/alerts.yml) every five seconds and sends alerts to Alertmanager. The local receiver is used; external notification integrations and optional incident-ticket automation are not implemented.
 
-Start/rebuild the existing stack (`docker compose up --build -d`). Grafana is provisioned
-from `monitoring/grafana/` and queries Prometheus internally. Open
-<http://127.0.0.1:3000/d/capstone-m4> (user `admin`, local demo password
-`capstone-local-demo`). Set `GRAFANA_ADMIN_PASSWORD` before the first start for a
-non-demo deployment; Grafana persists its initial credentials in `grafana-data`.
-Both Compose files bind Grafana to loopback only; use authorised tunnel/local access
-on EC2. Do not open port 3000 to the internet. Prometheus remains private on AWS.
+| Alert | Trigger | Hold time |
+| --- | --- | ---: |
+| `NodeDown` | Expected scrape target is unreachable | 15 s |
+| `HighLatency` | Reachable node CRUD p99 > 500 ms, at least 20 estimated observations in 1 minute | 30 s |
+| `ReplicationLag` | Valid follower telemetry, oldest unapplied event > 5 s | 15 s |
+| `ReplicationTelemetryMissing` | Expected follower down or telemetry unavailable/invalid | 15 s |
 
-The dashboard includes request latency quantiles, throughput, error rate, expected vs
-reachable nodes, readiness, replica lag in events/seconds, and leader-only live record
-counts. The readiness gauge reflects the existing coordinator registration check or
-local SQLite accessibility; it does not prove live quorum availability. `up` is the
-scrape health signal. Record counts exclude tombstones, not the future M5 ownership
-filter. Counting records on each scrape is appropriate for this small lab, but adds
-SQLite read overhead; measure this with the final benchmark.
+Prometheus retains expected active targets even when unavailable. A staged shard is not an active target until committed. Alert detection takes additional scrape/evaluation time; the configured hold time is not an exact end-to-end detection measurement.
 
-The leader writes `created_at` for new log events and provides an optional `telemetry`
-field in replication log pages. The follower publishes backlog after the page is
-committed locally. The age is calculated on the leader (no cross-host clock
-subtraction), sampled at the last successful poll; it is not time since the poll.
-A failed poll or a sample older than 5 seconds produces NaN (unknown); a stopped
-follower has `up=0` and no fresh lag series. M3 events have NULL creation timestamps,
-so an old unapplied event can have known event count but unknown age. Existing
-records, offsets and event ordering are preserved. A healthy idle follower has zero lag.
-
-The 24-hour SLI panels use a separate eligible histogram: matched CRUD 2xx, semantic
-404/409 and 5xx; validation and other 4xx are excluded. Availability is non-5xx /
-eligible observations; latency is the <=0.5s bucket / eligible observations. These
-are observed server-side ratios, not external uptime; insufficient data yields NaN.
-Use request counts and scrape coverage alongside these ratios. Thresholds are initial
-99% objectives, not guarantees or benchmark results.
-
-Verify: generate CRUD traffic as above; open the dashboard and select Last 5 minutes.
-Expect seven reachable targets, two leader record-count series, four follower lag
-series, and zero lag when caught up. Stop one follower (`docker compose stop
-shard-1-follower-1`); its expected target remains visible with `up=0` and lag unknown.
-Start it again (`docker compose start shard-1-follower-1`) and confirm recovery. With
-R=3, reads for that replica set may return 503 during the outage; do not treat that as
-an observability failure. Alerts and alert delivery are the next task (M4 1.4).
-
-### Alerts and Alertmanager (Task 1.4)
-
-Prometheus evaluates `monitoring/rules/alerts.yml` every five seconds and sends
-firing and resolved alerts to Alertmanager. Both Compose configurations include
-Alertmanager; its UI/API are bound to host loopback port 9093. The `local` receiver
-has no external notification integration (optional M4 operational automation is
-not implemented here). View active alerts in Alertmanager, and pending/firing
-rules in Prometheus. Resolved alerts disappear from the active Alertmanager list.
-
-| Alert | Condition | Hold time |
-| --- | --- | --- |
-| NodeDown | Expected static target `up == 0` | 15 s |
-| HighLatency | Per-node CRUD p99 > 0.5 s with >= 20 estimated observations in 1 min; target reachable | 30 s |
-| ReplicationLag | Reachable follower, valid telemetry, oldest pending event > 5 s | 15 s |
-| ReplicationTelemetryMissing | Expected follower is down or lacks valid telemetry | 15 s |
-
-Thresholds follow ADR-013; low sample counts suppress high-latency alerts. Lag
-alerts require valid telemetry, and a down follower also raises the missing-data
-alert rather than reporting zero lag. Static expected targets are retained even
-when a container stops; M5 must maintain the inventory during scaling.
+On a healthy two-shard cluster, without a concurrent migration:
 
 ```bash
-docker compose up -d
-docker compose restart prometheus
-docker compose exec -T prometheus promtool check config /etc/prometheus/prometheus.yml
-docker compose exec -T -w /etc/prometheus/rules prometheus promtool test rules alerts.test.yml
-docker compose exec -T alertmanager amtool check-config /etc/alertmanager/alertmanager.yml
+docker compose --profile scale stop shard-1-follower-1
+# Observe the dashboard, Prometheus /targets and /alerts, and Alertmanager.
+docker compose --profile scale start shard-1-follower-1
+# Confirm seven healthy targets and resolved alerts after telemetry refreshes.
 ```
 
-Open `http://127.0.0.1:9090/alerts` and `http://127.0.0.1:9093`. From a healthy
-baseline, record UTC time, stop one follower, observe pending and firing, then
-start the follower and record when the alert resolves:
+The controlled stop/restart was verified in AWS. HighLatency also fired during the read-load autoscaling demonstration and resolved after the load decreased. With strict R=3, a follower outage can cause affected quorum reads to fail; detecting a failed node does not imply uninterrupted reads. ReplicationLag and missing-telemetry handling were tested locally. Do not stop a replica during a benchmark or active migration.
 
-```bash
-date -u +%FT%TZ
-docker compose stop shard-1-follower-1
+*Evidence to insert — Prometheus targets and firing NodeDown alert or Alertmanager.*
 
-curl -fsS http://127.0.0.1:9090/api/v1/alerts
-curl -fsS http://127.0.0.1:9093/api/v2/alerts
-date -u +%FT%TZ
-docker compose start shard-1-follower-1
-```
+<!-- ![Prometheus NodeDown](docs/screenshots/m4-prometheus-node-down.png) -->
 
-Detection depends on scrape/evaluation intervals, timeouts and notification
-scheduling; 15 seconds is the rule hold time, not an end-to-end guarantee.
-The promtool tests use synthetic metric samples for sustained high latency, low
-volume, healthy latency, idle traffic, valid lag, invalid/missing telemetry and
-node failure/recovery. Actual high-latency and sustained-lag measurements under
-load are separate from those deterministic rule tests; no synthetic metrics are
-injected into the running application.
+*Evidence to insert — recovered cluster / resolved alerts.*
 
-### Timestamp versioning (Task 2.1)
+<!-- ![Recovered monitoring targets](docs/screenshots/m4-recovered-targets.png) -->
 
-Record states and ordered replication events now retain `timestamp_ns` (UTC epoch
-nanoseconds), `origin` (stable logical shard ID) and `timestamp_legacy`. The leader
-assigns `max(time.time_ns(), previous_key_timestamp + 1)` inside the same SQLite
-transaction as the record and log append. Deletes retain the timestamp as a tombstone.
-Integer `version` and log `sequence` retain their M3 meanings. Followers and read repair
-preserve the original metadata rather than generating new timestamps.
+## 4. Timestamp versioning and Last-Write-Wins (LWW)
 
-Existing databases are upgraded in place. Legacy rows and events use their old
-integer version as a synthetic timestamp, marked `timestamp_legacy=true`, and their
-logical shard as origin. This is not a historical UTC timestamp. Offsets, values,
-log sequence and M4 `created_at` (lag telemetry) are preserved. Keep the existing
-volumes and upgrade all replicas and the coordinator together (mixed M3/M4 internal
-wire formats are not supported). Back up the volumes before upgrading real data.
+Records and replication events carry a UTC nanosecond timestamp and stable origin identity. The leader allocates a per-key timestamp as the maximum of local wall time and the previous key timestamp plus one. Versions are compared lexicographically by `(timestamp, origin)` in reads, repair and replica application; identical metadata with different payloads is rejected as corruption. Tombstones participate in the comparison and migration preserves their metadata. Legacy M3 integer versions are upgraded deterministically, not treated as historical wall-clock measurements.
 
-At this intermediate step, winner selection still uses M3 integer ordering; the
-shared timestamp/origin LWW comparator is the next task (2.2). The public CRUD JSON
-is unchanged. Quorum reads now include `X-Record-Timestamp-Ns` and
-`X-Record-Timestamp-Legacy` alongside `X-Record-Version`.
+The per-key version counter and ordered replication offset remain distinct from the timestamp. LWW is deterministic, but may discard concurrent updates or select an unintended winner under clock skew. It does not provide vector-clock causality, global ordering or multi-leader consensus. See [ADR-015](docs/adr/ADR-015-timestamp-lww.md).
 
-Verify with `python -m pytest -q tests/test_timestamp_versioning.py` and the full
-suite, then rebuild with `docker compose up --build -d --force-recreate` (do not
-remove volumes). Create, update and read a fresh record through the coordinator:
-the two quorum read responses should report increasing version and timestamp
-headers. The tests also verify clock regression, concurrent writes, legacy migration,
-follower replay, read repair, and invalid metadata rejection.
+## 5. MCP server
 
-### Last-Write-Wins (LWW)
+The `capstone_mcp/` server is a separate local stdio process, not an LLM or a public network service. It wraps the coordinator API and exposes `EXISTS(table,key)`, `CREATE(table,key,value)`, `READ(table,key)` and `DELETE(table,key)`, with input validation and controlled tool errors. The default policy allows only EXISTS/READ on `m4_mcp_demo`; CREATE and DELETE require explicit scopes and are restricted to allowlisted `m4_mcp_` demo tables. Identifiers are validated, values are JSON objects limited to 16 KiB, and the client does not receive arbitrary URL or migration tools.
 
-Read quorum selection, follower read repair and replication apply use the
-same `(timestamp_ns, origin)` lexicographic order (ADR-015). The per-key
-integer version is retained as metadata; the replication sequence remains the
-contiguous durable log offset. Missing state sorts before committed versions.
-Equal timestamp/origin with different record metadata or payload is rejected
-as corruption (HTTP 502 on quorum reads; HTTP 409 on the repair endpoint).
-Tombstones participate in the same comparison, so stale replay cannot restore
-an older value. A legitimate newer CREATE can supersede a tombstone.
-
-The follower commits a SHA-256 receipt for each newly consumed sequence in the
-same transaction as its record and offset. Repeating that sequence with the
-same event is idempotent; a changed event is rejected even after restart.
-Older offsets from before this upgrade have no reconstructable receipts; they
-are never reapplied, and a conflict with the current version identity is still
-rejected. Receipts are retained for this teaching implementation; production
-retention/compaction would need a separate policy.
-
-Read repair remains follower-only: an unexpected newer follower state may win
-a quorum read, but the coordinator does not overwrite the leader outside its
-ordered write path. M5 will need a controlled import/migration mechanism.
-LWW is not causal ordering, multi-leader consensus, or a substitute for clock
-synchronisation. All replicas must run the same version of the code.
-
-Run the deterministic conflict tests and the complete regression suite:
-
-```sh
-python -m pytest -q tests/test_lww.py
-python -m pytest -q
-```
-
-The tests cover cross-origin ties, higher counters with older timestamps,
-read repair, corrupted equal identities, transactional offset rollback,
-receipt persistence, and tombstone replay. They use isolated SQLite databases
-and mocked quorum HTTP requests; they do not modify the running cluster.
-
-### Local MCP record tools
-
-The MCP server is a separate local Python process launched by a trusted stdio
-client, not a network service or an LLM. It wraps the existing coordinator API
-(default quorum reads). Install its dependencies in the local virtualenv:
+To reproduce the Claude Desktop demonstration on a **local** cluster:
 
 ```bash
 python -m pip install -r requirements-dev.txt -r requirements-mcp.txt
-python -m pytest -q
-```
-
-Start the existing Compose stack, then provision a disposable table (the
-coordinator's in-memory table catalogue needs re-registration after restart):
-
-```bash
 curl -i -X POST http://127.0.0.1:8080/tables \
   -H 'Content-Type: application/json' \
   -d '{"name":"m4_mcp_demo","partition_key":"id"}'
-```
-
-A 409 means the table is already registered. Generate the Claude Desktop config
-fragment from the active virtualenv:
-
-```bash
 python scripts/mcp_claude_config.py --create --delete
 ```
 
-Merge the `cloud-capstone` entry into `mcpServers` in
-`~/Library/Application Support/Claude/claude_desktop_config.json` (do not overwrite
-other servers). Restart Claude Desktop fully. Confirm four tools are discovered:
-`EXISTS(table,key)`, `CREATE(table,key,value)`, `READ(table,key)`, `DELETE(table,key)`.
-Ask the client to operate on `m4_mcp_demo` only, using a fresh key: check absence,
-create, read, check existence, delete and check absence. Capture actual client
-output. A duplicate CREATE returns conflict. Then remove `DELETE` from
-`CAPSTONE_MCP_SCOPES` in the config, fully restart the client, and demonstrate a
-permission denial. Also try READ on a table outside the allowlist.
+Merge the printed `cloud-capstone` entry into `mcpServers` in `~/Library/Application Support/Claude/claude_desktop_config.json`, preserving other servers, then fully restart Claude Desktop. With a fresh key in the demo table, check absence, create, read, check existence, delete and check absence. Remove DELETE from `CAPSTONE_MCP_SCOPES` and restart to verify denial; also test an out-of-allowlist table. A duplicate table registration returns 409.
 
-Defaults: only EXISTS and READ, allowlist `m4_mcp_demo`, local HTTP coordinator.
-CREATE and DELETE are individually enabled at launch and restricted to allowlisted
-`m4_mcp_` tables. Table/key identifiers are 1–128 safe ASCII characters; CREATE
-values are JSON objects capped at 16 KiB. Errors are controlled MCP tool errors;
-network errors during a mutation do not guarantee it was not applied. No automatic
-retries or arbitrary URLs. Returned record data may contain prompt injection;
-server-side checks apply to each call but cannot distinguish malicious model intent
-within an already granted scope. Only enable delete for disposable demo data.
+MCP controls apply per tool call, not to direct REST access. The local stdio launcher is trusted; these controls are not remote user authentication or an OS sandbox. Stored record values are untrusted data and may contain prompt injection. Scoped permissions limit the impact but cannot guarantee that an allowed mutation reflects legitimate intent. Enable write/delete only for disposable data. See [ADR-014](docs/adr/ADR-014-mcp-agent-boundaries.md).
 
-Local stdio trusts the OS account/launcher, not a remote identity. The existing
-coordinator REST API is not protected by these MCP permissions; keep it in a trusted
-network (do not publish it for the MCP demo). No AWS deployment or paid model API
-is needed for this local MCP server. Claude Desktop or another independent client
-is still required for the defence; pytest alone is not the demonstration.
+*Evidence to insert — Claude Desktop tool discovery and successful record lifecycle.*
 
-## Milestone 5 — Health checks and deployed build identity
+<!-- ![Claude Desktop MCP demonstration](docs/screenshots/m4-mcp-claude.png) -->
 
-The coordinator and every storage replica expose `GET /health`, `GET /ready`
-and `GET /version`. Liveness checks whether the process responds. Coordinator
-readiness retains the M3 initial registration gate (`EXPECTED_SHARDS`); it
-returns 503 until all configured groups are registered. Replica readiness is
-local SQLite readability, not a write test, replication freshness or quorum
-availability. Prometheus `up`, lag and CRUD error metrics remain independent.
-`/replica-sets` reports registered groups separately from `active_shards`, which
-only lists complete groups once the registration gate is satisfied. This is a
-registration-based view, not live membership; dynamic activation is a separate
-rebalancing task. The legacy unconfigured local coordinator mode is unchanged.
+*Evidence to insert — denied tool call after restricting permissions.*
 
-`/version` returns `service`, `build_version` and `build_status`; replicas also
-return shard ID, replica ID and role. A full 40-character Git SHA is embedded in
-the image through the `BUILD_REVISION` build argument. Missing or non-SHA values
-report `unknown`; the API version is not used as a deployed build identifier.
-This is source-revision metadata, not a cryptographic attestation or image digest.
-For a meaningful local build identity, commit changes first and build from a clean
-working tree:
+<!-- ![MCP permission denial](docs/screenshots/m4-mcp-denied.png) -->
 
-```bash
-git status --short
-BUILD_REVISION="$(git rev-parse HEAD)" docker compose up --build -d --force-recreate
-curl -fsS http://localhost:8080/health
-curl -fsS http://localhost:8080/ready
-curl -fsS http://localhost:8080/version
-docker compose exec -T coordinator python - "$(git rev-parse HEAD)" < scripts/verify_m5_actuators.py
+# Milestone 5 — Preparing for production
+
+M5 adds persistent topology, verified online rebalancing, latency-driven logical autoscaling, a read-only AI Ops Agent and an isolated AWS deployment. It is a production-readiness exercise within the AWS Academy constraints, not a claim of production-grade availability.
+
+## 1. Final architecture
+
+```mermaid
+flowchart TD
+    Client[REST client / YCSB] --> C[Coordinator: API, consistent hash ring, quorum, persistent topology]
+    MCP[Local MCP client / stdio server] --> C
+    C --> L1[Shard 1 leader]
+    C --> L2[Shard 2 leader]
+    C --> L3[Shard 3 leader: staged / active]
+    L1 --> F1[Two followers]
+    L2 --> F2[Two followers]
+    L3 --> F3[Two followers]
+    C -. quorum reads .-> F1
+    C -. quorum reads .-> F2
+    C -. quorum reads .-> F3
+    P[Prometheus] -. scrapes active nodes .-> C
+    P -. scrapes replicas .-> L1
+    P -. scrapes replicas .-> L2
+    P -. scrapes replicas .-> L3
+    P -. scrapes replicas .-> F1
+    P -. scrapes replicas .-> F2
+    P -. scrapes replicas .-> F3
+    P --> G[Grafana]
+    P --> A[Alertmanager]
+    P --> O[Deterministic host autoscaler]
+    O --> C
+    O --> D[Docker Compose: start / stop staged group]
+    D --> L3
+    P --> AI[Read-only Ops adviser]
+    A --> AI
+    C --> AI
+    AI --> R[Validated action recommendation]
 ```
 
-The verification script checks all registered members directly on the Compose
-network. The existing AWS bootstrap forwards `CodeRevision` into the build;
-use a full commit SHA (as CI does), not a mutable branch, for a known identity.
-The AWS deployment itself is verified separately. No volumes need to be removed.
-The `/version` response is intentionally limited to build and node identity,
-and never contains credentials, environment dumps or filesystem paths.
+- The default strict quorum is N=3, W=1, R=3 (`R + W > N`). Normal writes are durably acknowledged by the leader; strict reads compare the configured number of replica versions. Replicas persist independent SQLite databases and follower offsets.
+- The coordinator persists its table catalogue, active ring generation and migration state. Registration and active membership are separate. A third replica set may be registered and ready without owning any keys.
+- AWS runs one coordinator, two or three logical replica sets, Prometheus, Grafana and Alertmanager on one EC2 instance. All storage is on that host. The third group is initially stopped; the host controller starts or stops it only through the verified workflow.
+- The adviser can run on a MacBook using AWS telemetry over SSH and local Ollama inference. It has no mutation tools or migration credentials. The deterministic controller runs on the EC2 host, not on the MacBook.
 
-## Milestone 5 — Staged shard registration (Step 09)
+## 2. Health, readiness and build identity
 
-Local Compose explicitly admits `shard-3` through `STAGED_SHARDS`; its three
-services are opt-in via the `scale` profile. Unknown shard IDs and unexpected
-staged replica identities/URLs are rejected. Duplicate registrations are
-idempotent. The fixed initial topology is unchanged; registration of a staged
-leader does not change the active hash ring or the initial readiness gate.
-`GET /shards/candidate/shard-3` returns `pending` until all three expected members
-respond with matching `/health` identities and successful `/ready` checks.
-Once eligible, the preview ring contains 300 virtual positions, while the
-active ring still has 200. Eligibility is a snapshot of local readiness, not
-replication freshness or durable migration completion. The preview never
-publishes the ring or redirects any public CRUD. `GET /replica-sets` reports
-registered groups (including pending ones) separately from active groups.
+`GET /health`, `GET /ready` and `GET /version` are implemented on the coordinator and all replicas. Health is process liveness. Readiness checks registration/topology at the coordinator and local SQLite accessibility at replicas; it does not prove live quorum or fresh replication. The `/version` response reports the full source revision embedded via `BUILD_REVISION` and node identity, not a cryptographic attestation. A missing/invalid revision reports `unknown`.
 
-After deploying this patch with the usual two-shard build, create a test table
-and record, then start just the new services without recreating the coordinator:
+`GET /quorum`, `/replica-sets`, `/shards/topology` and `/shards/candidate/shard-3` provide configuration, membership, migration and candidate evidence. Prometheus independently reports active-node scrape health. A fresh two-shard deployment has seven application nodes; an activated third shard increases that to ten.
+
+## 3. Background migration and atomic ring cutover
+
+The coordinator uses consistent hashing and durable topology generations to change key ownership. A candidate group must have its expected leader and followers ready. A background job scans active leaders, copies only changed-owner records and tombstones, then replays ordered log events to recorded watermarks. Reads continue on the old ring while the copy is in progress.
+
+At finalisation, the coordinator closes the write gate, drains in-flight writes and advances durable leader generation fences. New writes may receive 503 with Retry-After. The worker replays final events and verifies changed-owner data on all three destination replicas before atomically committing the new generation and publishing the new ring. The finalisation deadline is 120 seconds. Failed/incomplete operations must be inspected and fences recovered before retrying. On scale-in, the same algorithm moves departing ownership to surviving shards; only after commit may the inactive group be stopped. Retained physical copies are not automatically deleted.
+
+Authenticated migration endpoints use `X-Migration-Token`; do not expose the token in public HTTP requests, screenshots or logs. The distribution endpoint counts logical ownership separately from physical copies, using a non-atomic scan. See [ADR-017](docs/adr/ADR-017-shard-rebalancing.md) and the [migration implementation](coordinator/migration.py).
+
+The local round-trip demo verifies a two-to-three-to-two cycle and records/tombstones before and after cutover. On a **local disposable demo cluster** with a consistent non-empty migration token, two active shards, no concurrent clients and all candidate replicas started:
 
 ```bash
-docker compose --profile scale up -d --no-deps shard-3 shard-3-follower-1 shard-3-follower-2
-curl -fsS http://localhost:8080/shards/candidate/shard-3
-curl -fsS http://localhost:8080/replica-sets
-```
-
-Repeat the candidate query after startup if the group is still pending.
-Read the existing record again: ownership has not changed. Stop a staged
-follower to confirm the preview returns pending while the initial two groups
-remain ready; restart it to recover eligibility. There is intentionally no
-activation endpoint yet: safe migration, durable topology and table metadata,
-atomic cutover, cleanup, scale-in, dynamic scrape targets and AWS provisioning
-belong to subsequent steps. Until then registration is in memory and a
-coordinator restart requires re-registration; Prometheus still monitors the
-original seven nodes. The fixed DNS allowlist is not authentication; use a
-trusted network, and never expose the registration API to untrusted clients.
-
-### M5 — migration storage primitives (Step 10a)
-
-This stage does not activate a new ring or migrate production data. Leaders expose
-`GET /internal/migration/scan` with bounded keyset pagination (`after_table`,
-`after_key`, `limit`) including tombstones, and `POST /internal/migration/import`
-with `{ "table": "...", "state": { ... replica state ... } }`. Both require
-`X-Migration-Token` matching the non-empty `MIGRATION_TOKEN` environment variable;
-without a configured token both endpoints deny access. Local Compose passes the
-variable to leaders. Do not commit or expose the token. AWS migration credentials
-and orchestration will be configured separately. This protects the new endpoints,
-not the pre-existing internal REST API.
-
-An import preserves the incoming timestamp, origin, legacy marker and counter,
-uses the same LWW comparator as replication and appends a destination-local log
-sequence in the same SQLite transaction. A stale or repeated import is a no-op;
-conflicting identical identities fail. Every successful import response waits for
-both followers to acknowledge at least the returned sequence (W=3, independently
-of the normal write quorum). A timeout may leave a durable local import; retrying
-waits for replication again. Final migration verification must compare states on
-all destination replicas before publishing the new ring. Pages are not a global
-snapshot; the coordinator must capture/replay source log watermarks in the next
-stage. Source records remain untouched.
-
-The old unique `(table_name, record_key, version)` constraint on the events table
-is removed transactionally during startup because integer counters can collide
-across origins; log sequence numbers and follower offsets are preserved. This
-schema upgrade is intended for the existing capstone schema and is not a rolling
-mixed-version upgrade. Keep volumes and back up important data before upgrading.
-
-Run `python -m pytest tests/test_migration_storage.py -v` to exercise scans,
-metadata preservation, tombstones, idempotency, atomicity and access control.
-
-### M5 — Persistent coordinator topology (step 10b)
-
-`COORDINATOR_DB_PATH=/data/coordinator.sqlite3` enables the durable catalogue,
-registered replica identities and ring generation on the `coordinator-data`
-volume in both Compose configurations. The initial configured groups seed a
-fresh database; a saved generation takes precedence on restart. An incompatible
-configured shard allowlist fails startup rather than silently reverting routing.
-The coordinator remains single-process; this is not a replicated control plane.
-
-`GET /shards/topology` reports the active generation, membership and latest
-migration state. `GET /replica-sets` includes `ring_generation`. The SQLite
-transaction changes the generation and migration status together. A copying job
-found on startup is marked aborted, retaining its progress for diagnosis and
-leaving the source ring authoritative. A later worker will retry from scratch.
-There is no migration-start or commit HTTP endpoint in this step. The internal
-commit method must only be called by the future fenced, verified worker.
-
-Replica registrations are restored as known identities, not as evidence that
-nodes are healthy now. `/ready` still checks registration completeness; actual
-replica health and quorum success are separate. All new table definitions are
-persisted before acknowledgement; old definitions lost before this upgrade cannot
-be recovered automatically from record keys (the original partition key is not
-stored on shards). Re-register an old table with its original partition key if
-needed. No shard data is removed by this upgrade.
-
-Verify locally with `pytest tests/test_persistent_topology.py -v`. With the
-scale profile running and the migration token still exported, create a fresh
-table and record, restart only the coordinator (`docker compose --profile scale
-restart coordinator`), then repeat the record read and inspect `/shards/topology`.
-Do not remove volumes. The active generation stays at 1 in this step.
-
-### M5 — online seed copy and bounded replay (Step 10c.1)
-
-With local Compose `scale` profile and the same non-empty `MIGRATION_TOKEN`
-exported for coordinator and all leaders, start a seed copy:
-
-```bash
-curl -fsS -X POST http://localhost:8080/shards/migrations \
-  -H "X-Migration-Token: $MIGRATION_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"shard_id":"shard-3"}'
-curl -fsS http://localhost:8080/shards/topology | python -m json.tool
-```
-
-The authenticated start returns 202; a single background worker captures source
-log watermarks before scanning, copies only keys whose authoritative owner
-changes (including tombstones), then replays the contiguous log up to a fixed
-post-scan watermark per source. Imports preserve version identity and require
-all three destination replicas to acknowledge. Progress counts transfers,
-including idempotent retries, not unique records. The active ring never changes
-in this step; the final status `prepared` means a seed copy and bounded replay,
-**not** readiness for cutover. Writes after the replay target may not yet be on
-shard-3. A failed job is aborted; a restart aborts copying/prepared jobs and a
-new run can repeat the idempotent copy. No source data is deleted. The worker
-has a 15-minute total deadline and uses local Compose leader identities only.
-
-For a fresh demo table containing `record-1` through `record-40` (a moved key
-may be deleted through the public API before the copy), stop demo writes before
-starting the copy, then verify once status is `prepared`:
-
-```bash
-docker compose exec -T coordinator python - "$TABLE" 40 < scripts/verify_m5_seed_copy.py
-```
-
-The script compares source state with all destination replicas for moved keys,
-checks unchanged keys are absent from the fresh destination table, and checks
-public API responses. Tests also simulate changes during scan, a failed durable
-import and a replication log gap. Actual concurrent writes after the bounded
-replay target, destination-ahead conflict checks, final fencing and atomic ring
-activation are the next step (10c.2). The token is a local shared secret, not
-full internal API authentication; do not expose internal ports or publish it.
-AWS integration is not implemented by this patch.
-
-### M5 — final replay, atomic cutover and scale-in (Steps 10c.2 / 10d)
-
-**Local Compose only at this stage.** Keep the existing data volumes and export
-one non-empty `MIGRATION_TOKEN` for the coordinator and all leaders. Rebuild all
-application containers together; do not mix versions. The normal client write
-API is unchanged, but coordinator-to-leader writes carry the token and current
-ring generation. A durable SQLite generation fence serializes with the local
-mutation transaction, including a request that timed out at the coordinator.
-Only one coordinator process is supported. A stale generation is rejected;
-internal writes with a configured migration token require that secret.
-
-A seed copy remains `prepared` until the operator calls
-`POST /shards/migrations/{id}/finalize` with `X-Migration-Token`. The coordinator
-closes its write gate (new writes get 503/Retry-After), drains in-flight writes,
-and advances each participating leader's generation fence atomically in SQLite.
-Reads continue on the old ring. The worker captures final log watermarks,
-replays remaining events, compares each changed-owner record/tombstone against
-all three destination replicas, and checks candidate readiness. Only then does
-it atomically commit the generation in SQLite and publish the new routing ring.
-The finalization deadline is 120 seconds; `write_fence_ms_before_commit` measures
-elapsed gate time to just before the final durable commit (not end-to-end client
-latency). No claim of zero write interruption. The verification scan adds work
-under the fence and is intentionally conservative for a small teaching cluster.
-
-Scale-in uses the same start endpoint with `{"shard_id":"shard-3","action":"remove"}`.
-It migrates the departing group's owned records/tombstones, leaving at least
-shard-1 and shard-2. Only after the migration is `committed` and shard-3 is absent
-from `active_shards` may its containers be stopped. Retain its volumes: old
-copies are not removed, and a later add reconciles them under LWW. The replica
-registry can retain nine known identities even with only six active replicas.
-If a new or restored shard has an incompatible persisted generation, cutover
-fails closed; do not reset an authoritative volume. There is no automatic
-physical cleanup, online disk replacement or multi-coordinator consensus.
-
-If a coordinator restarts after Step 10c.1 with a prepared job, that job is marked
-`aborted`; repeat the seed copy using a fresh migration ID. If a finalizing job
-fails or is interrupted, the source generation remains authoritative. The worker
-attempts to roll back all fences; `fences_restored: true` confirms recovery. If
-not restored, bring all participating groups up, then call
-`POST /shards/migrations/{id}/recover` with the same token. Only retry a migration
-after recovery. Cancelled fence IDs prevent delayed requests from re-fencing
-leaders. A committed job cannot be recovered/rolled back using that endpoint.
-
-Run the full demonstration (starts with two active groups, all nine replicas up,
-R=3, no concurrent external clients; creates a fresh demo table):
-
-```bash
-python -m pytest tests/test_migration_cutover.py -v
-# after commit and with MIGRATION_TOKEN exported:
-BUILD_REVISION="$(git rev-parse HEAD)" WRITE_QUORUM=1 READ_QUORUM=3 \
-  docker compose --profile scale up --build -d --force-recreate
+docker compose --profile scale up --build -d
 docker compose exec -T coordinator python - < scripts/demo_m5_rebalance.py
 ```
 
-The script checks all demo keys and their quorum owner before/after each cutover,
-updates/deletes/creates moving keys after seed preparation, writes to shard-3
-after activation, repeats the reverse migration, and prints actual logical and
-physical distributions. It expects two generations to be committed. A failed
-script does not stop or erase storage; inspect `/shards/topology` before retrying.
-After the full successful cycle:
+Inspect `/shards/topology` before stopping the inactive third group; do not remove authoritative volumes or interrupt an in-progress migration. This is not a command to run against the final AWS topology without checking it first.
+
+## 4. p99-driven autoscaling
+
+The deterministic controller (`ops/controller.py`) uses coordinator CRUD p99 over a rolling one-minute window. CPU does not trigger scaling. It requires fresh, healthy telemetry, at least 20 estimated observations, applicable capacity checks and no active/unrecovered migration. Missing samples reset eligibility. Cooldown and separate thresholds prevent immediate oscillation.
+
+| Setting | Default policy | AWS demonstration |
+| --- | ---: | ---: |
+| Scale-up p99 threshold | > 500 ms | > 180 ms |
+| Scale-up sustained window | 30 s | 15 s |
+| Scale-down p99 threshold | < 250 ms | < 150 ms |
+| Scale-down sustained window | 300 s | 30 s |
+| Cooldown | 120 s | 20 s |
+| Polling interval | 5 s | 5 s |
+| Minimum estimated observations | 20 | 20 |
+| Logical shards | 2–3 | 2–3 |
+
+The shorter demonstration settings were chosen for the lab test and are not validated production thresholds. The executor is dry-run by default; apply mode requires `--confirm-capacity` and the deployment's `MIGRATION_TOKEN`. A single controller uses the fixed third Compose group. Capacity confirmation is an operator attestation with coarse resource checks, not an EC2 Auto Scaling Group. See [ADR-016](docs/adr/ADR-016-latency-autoscaling.md) and the [autoscaling runbook](docs/runbooks/m5-autoscaling-ops.md).
+
+### Observed AWS read-load demonstration
+
+| Metric | Scale-out | Scale-in |
+| --- | ---: | ---: |
+| Coordinator p99 at decision | 937.41 ms | 78.87 ms |
+| Sustained duration | 15.81 s | 30.28 s |
+| Decision to completion | 28.56 s | 3.51 s |
+| Logical shards | 2 → 3 | 3 → 2 |
+| Committed generation | 2 | 3 |
+
+A 300-second, 16-thread read workload produced 12,450 successful requests; 3,714 were served by shard-3. A 240-second, one-thread reduced workload produced 737 successful requests, including 91 served by shard-3 before its removal. The final 80 logical records were distributed 26/25/29 after scale-out and 32/48 after scale-in. The exact pre-scale-out distribution of all 80 records was not captured; the initial sample contained 40 records. Prometheus showed ten reachable targets after activation. This is a complete automatic scaling demonstration, **not YCSB**.
+
+![Observed read workload autoscaling](docs/figures/m5-read-autoscaling.svg)
+
+*Evidence to insert — Grafana with three active logical shards and key distribution after scale-out.*
+
+![alt text](<scale out.png>)
+
+*Evidence to insert — Prometheus showing 10/10 UP targets.*
+
+![alt text](<Prometheus 10:10.png>)
+
+*Evidence to insert — controller output showing committed scale-up and scale-down.*
+
+<!-- ![Automatic scale cycle](docs/screenshots/m5-autoscaler-cycle.png) -->
+
+## 5. AI Ops Agent
+
+The adviser (`ops/adviser.py`) consumes allowlisted telemetry, alert names, active topology, ownership counts, policy and operator capacity confirmation. It proposes `scale_up`, `scale_down`, `rebalance` or `no_action` with evidence references, rationale and preconditions. It validates the model's output, rechecks health/topology after inference and labels deterministic fallback separately. A recommendation is not an execution command. The adviser has no Docker adapter or mutation API calls and should run without the migration token. The optional human-approved execution loop is not implemented.
+
+AWS verification used local Ollama `qwen2.5:0.5b`. The observed generation was 3 with two active shards, p99 208.50 ms, approximately 814.91 estimated observations, healthy/fresh telemetry and no active alerts. With a 180 ms high threshold sustained for 15 seconds, both deterministic policy and validated LLM proposal selected `scale_up`. The output recorded `source=ollama`, `model_error=null` and `advisory_only=true`. The adviser emitted mandatory capacity, health and migration checks; it did not change topology. The explanation was generic and its evidence list omitted the numeric p99; valid schema and policy agreement do not guarantee factual completeness. See [ADR-018](docs/adr/ADR-018-ops-agent-autonomy.md).
+
+*Evidence to insert — terminal output showing Ollama proposal and mandatory preconditions (no credentials).*
+
+![alt text](<scale-up deploy ollama.png>)
+
+## 6. AWS deployment and CI/CD
+
+The final verified application revision on 10 December 2026 was `292489868ac8264a3fe7686c7d1379c86a6abb21`. This identifies the deployed implementation, not later README or benchmark-script commits. The `Milestone 5 CD` workflow creates an isolated `capstone-m5` CloudFormation stack in `us-east-1`, reusing `capstone-network` if present. It runs on `main` with manual inputs `allowed_client_cidr` (operator public IPv4/32), `key_name` (existing EC2 key pair name) and `instance_type` (`t3.medium` default, `t3.small` alternative). Temporary Academy AWS credentials are stored as GitHub Actions secrets. The observed deployment used Amazon Linux 2023, `t3.medium` and encrypted 24 GiB gp3 storage.
+
+CloudFormation bootstraps the committed revision and signals completion after initial node/version/monitoring checks. The deployment verified all seven application nodes against the same full build SHA, 7/7 healthy targets and rejection of an unauthorised migration request. The API and SSH are restricted to the operator's CIDR; monitoring UIs bind to loopback and are reached through SSH. The demo API uses HTTP without general client authentication: synthetic data only. The workflow is create-only and does not automate in-place upgrades or data-preserving replacements.
+
+Relevant workflows: [M3 CI](.github/workflows/ci.yml), [M4 observability CI](.github/workflows/m4-observability.yml), [M4 MCP CI](.github/workflows/m4-mcp.yml), [M5 actuator CI](.github/workflows/m5-actuators.yml), [M5 migration CI](.github/workflows/m5-rebalance.yml) and [M5 CD](.github/workflows/m5-deploy.yml). The last covers deployment; the migration CI exercises the round-trip and persistence on disposable Compose resources. Benchmark results come from actual experiments, not CI pass status.
+
+See the [AWS deployment runbook](docs/runbooks/m5-aws-deployment.md) for exact provisioning, verification, access and cleanup instructions.
+
+*Evidence to insert — successful Milestone 5 CD GitHub Actions run.*
+
+![alt text](<deploy cd git hub.png>)
+
+*Evidence to insert — CloudFormation CREATE_COMPLETE and EC2 instance details, with sensitive identifiers redacted as appropriate.*
+
+<!-- ![AWS CloudFormation deployment](docs/screenshots/m5-cloudformation.png) -->
+
+*Evidence to insert — deployment verification terminal showing seven nodes and matching build SHA.*
+
+<!-- ![Verified AWS deployment](docs/screenshots/m5-deployment-verification.png) -->
+
+## 7. Running and verifying the final system
+
+### Local quick start
+
+Prerequisites: Docker with Compose v2, Python 3.11-compatible environment, Git; Java and Maven for YCSB. Create a fresh virtual environment if needed:
 
 ```bash
-docker compose --profile scale stop shard-3 shard-3-follower-1 shard-3-follower-2
-curl -fsS http://localhost:8080/shards/topology | python -m json.tool
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements-dev.txt -r requirements-mcp.txt
+python -m pytest -q
+docker compose config --quiet
 ```
 
-`GET /shards/distribution?table=...` (token required) scans active leaders and
-counts only live keys owned under the current ring, with tombstones and physical
-copies separately. It is a non-atomic scan; quiesce external writes for exact
-comparisons. Prometheus HTTP service discovery refreshes the active expected
-replica targets every 5 seconds, including unavailable active nodes so NodeDown
-still works. Pending groups are checked by the candidate endpoint, not alerted
-as active targets. Local Compose enables a coordinator distribution sample every
-30 seconds via `DISTRIBUTION_SAMPLE_INTERVAL`; use 0 to disable for benchmarks.
-It scans full active leaders (including old tables) and skips active migrations.
-The Grafana logical distribution panel uses `capstone_shard_owned_live_records`;
-missing or expired samples and samples from an older generation are omitted.
-The physical copies panel deliberately includes retained non-owner copies. The
-sampling overhead and write fence cost should be considered in benchmarks.
+For a fresh local deployment, generate one migration token and preserve it privately for subsequent sessions (do not replace a token already in use). With a committed source revision, start the base services without the `scale` profile:
 
-The shared token and fixed Compose identities are demonstration controls, not a
-complete authenticated data plane. AWS scale profile, provisioning and security
-integration remain future work. Existing AWS two-shard mode is not enabled for
-migration by this patch.
+```bash
+# Fresh local deployment only: keep the same token for all participating services.
+export MIGRATION_TOKEN="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export BUILD_REVISION="$(git rev-parse HEAD)"
+export WRITE_QUORUM=1 READ_QUORUM=3
+docker compose up --build -d
+curl -fsS http://localhost:8080/health
+curl -fsS http://localhost:8080/ready
+curl -fsS http://localhost:8080/version
+curl -fsS http://localhost:8080/quorum
+curl -fsS http://localhost:8080/shards/topology
+```
 
-### Milestone 5: latency-driven autoscaling and Ops Agent
+Wait for initial registration/readiness before interpreting the checks. Existing persistent volumes may contain a different committed topology; inspect it before running demos. Do not use `down -v`. If continuing an existing deployment, use its original token and quorum configuration rather than generating new credentials.
 
-See [the local autoscaling and Ops Agent runbook](docs/runbooks/m5-autoscaling-ops.md)
-for production defaults, opt-in host-side execution, real traffic smoke tests,
-model-backed read-only advice, and current validation limitations.
+Local UIs: [Prometheus](http://localhost:9090/targets), [Grafana](http://localhost:3000/d/capstone-m4), [Alertmanager](http://localhost:9093). Grafana's local disposable default is `admin` / `capstone-local-demo`; set a private password before first start for a non-demo installation. AWS generates its own password. Do not expose monitoring publicly.
+
+To generate a small read workload:
+
+```bash
+TABLE="m5_demo_$(date +%s)"
+python -m ops.workload --table "$TABLE" --seed
+python -m ops.workload --table "$TABLE" --threads 4 --delay 0.1 --seconds 120
+```
+
+To observe a read-only scaling decision in another terminal (with the local Python environment active):
+
+```bash
+python -m ops.controller --confirm-capacity
+```
+
+Use apply only on the actual deployment host, after readiness and resource checks, with the original exported token. The demonstration policy is reproduced in the AWS instructions below.
+
+### AWS access and operational demo
+
+On the MacBook, use the actual public IP from the CloudFormation outputs and your own private key path. Keep the SSH tunnel running in a separate terminal:
+
+```bash
+ssh -N -i ~/path/to/key.pem -o ExitOnForwardFailure=yes \
+  -L 19090:127.0.0.1:9090 -L 19093:127.0.0.1:9093 \
+  -L 13000:127.0.0.1:3000 ec2-user@PUBLIC_IP
+```
+
+AWS monitoring: [Prometheus](http://localhost:19090/targets), [Grafana](http://localhost:13000), [Alertmanager](http://localhost:19093). Read the generated Grafana password privately from the host's root-only `.env`; never include it in the README or screenshots.
+
+In an EC2 SSH session:
+
+```bash
+sudo -i
+cd /opt/cloud-capstone
+source .venv/bin/activate
+set -a
+. ./.env
+set +a
+free -h
+df -h .
+curl -fsS http://localhost:8080/shards/topology
+# Fresh two-shard topology only:
+bash scripts/verify_m5_deployment.sh "$BUILD_REVISION" 2
+```
+
+After inspecting capacity, topology, migration and health, start the controller on **EC2** (not on the MacBook). Create the log directory first:
+
+```bash
+mkdir -p data
+python -m ops.controller --apply --confirm-capacity \
+  --high 180 --low 150 --up-seconds 15 --down-seconds 30 \
+  --cooldown 20 | tee data/m5-aws-autoscale-demo.jsonl
+```
+
+From a second EC2 session, activate `.venv`, seed a unique table and generate high then reduced traffic with `ops.workload` (16 threads, zero delay, 300 seconds; then one thread, 0.3-second delay, 240 seconds). Inspect decisions, committed generations, real shard-3 reads and active targets. Timing and threshold crossings are not guaranteed on a different dataset or host. Stop the controller with Ctrl-C only after any migration has finished; never run two controllers or a manual migration concurrently.
+
+To reproduce the AWS adviser separately, stop local Compose services without deleting volumes, forward AWS 8080/9090/9093 to the corresponding free local ports, and keep Ollama running locally. Verify the forwarded `/version` first. With AWS workload generating samples and the controller stopped, run on the MacBook:
+
+```bash
+env -u MIGRATION_TOKEN python -m ops.adviser \
+  --model qwen2.5:0.5b --capacity-available \
+  --high 180 --low 150 --up-seconds 15 --observe-seconds 25 --debug-model
+```
+
+Do not run the applying controller on the MacBook through this tunnel. No Bedrock inference is required; its Academy access was not verified.
+
+## 8. Performance evaluation
+
+Full methodology, tables, migration statistics and limitations are in [M5 benchmark results](docs/m5-benchmark-results.md). Historical references: [M2 baseline](docs/m2-ycsb-baseline.md) and [M3 comparison](docs/m3-ycsb-comparison.md).
+
+### Fixed-topology YCSB baseline
+
+YCSB 0.17.0, Workloads A (50/50 reads/updates) and B (95/5), 1,000 records and 1,000 measured operations per workload, one thread, client on a MacBook and W=1/R=3 for M3/M5. Both M5 workloads completed with zero reported failures. Autoscaling was stopped for the fixed baseline.
+
+| Metric | M2 | M3 W1/R3 | M5 W1/R3 |
+| --- | ---: | ---: | ---: |
+| A throughput (ops/s) | 3.99 | 8.74 | 9.26 |
+| A READ p99 (ms) | 867.33 | 188.29 | 136.45 |
+| B throughput (ops/s) | 3.26 | 8.76 | 9.21 |
+| B READ p99 (ms) | 1047.55 | 168.06 | 141.95 |
+
+![Historical YCSB comparison](docs/figures/m5-baseline-comparison.svg)
+
+Relative to M2, M5 throughput was approximately 2.32× (A) and 2.83× (B). READ p99 was 84.3% and 86.4% lower. These are observed cross-milestone measurements, not an isolated autoscaling improvement: M2/M3 used t3.small, M5 used t3.medium, persistence/replication changed and client latency includes the network. The experiments were run on different dates. Single-run results and the small UPDATE sample in Workload B limit inference.
+
+### YCSB gradual profile with autoscaling enabled
+
+| Phase | Threads | Target ops/s | Actual throughput (ops/s) | READ p99 (ms) | UPDATE p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Low | 1 | 3 | 2.99 | 129.02 | 138.75 |
+| Medium | 8 | 30 | 29.87 | 561.66 | 569.86 |
+| High | 32 | Unlimited | 46.93 | 1064.96 | 969.73 |
+| Recovery | 1 | 3 | 3.00 | 137.86 | 148.86 |
+
+![YCSB gradual phase summary](docs/figures/m5-gradual-profile.svg)
+
+All four processes exited with code 0, and the supplied return-code summaries contain 12,148 successful operations and no reported non-OK codes. Scale-up began during the profile, but the old two-shard generation 3 remained active at profile end. After replay and verification completed, generation 4 committed with three active shards. The final logical distribution was 745/762/633 (2,140 records); 633 changed-owner keys were verified, and 5,487 log events were replayed. The measured pre-commit write-fence interval was **69.23 seconds**. It is not a directly measured client outage, but demonstrates a material write-interruption risk. The benchmark ended before final cutover, so its successful operations do not establish uninterrupted writes during cutover or a high-load performance gain from the newly activated shard.
+
+The final observed controller state had no eligible samples (p99 null, samples zero), so it did not scale down. The final observed AWS topology was generation 4 with three active shards. The separate read-load test above independently verified scale-in. Dedicated sudden-spike and sustained-high-load YCSB profiles were prepared but not executed. The complete gradual `telemetry.csv` was not available for the report, so YCSB time-series coverage is partial; no synthetic data was substituted.
+
+*Evidence to insert — Grafana during YCSB gradual profile, if captured (absolute time range covering the run).*
+
+<!-- ![YCSB gradual monitoring](docs/screenshots/m5-ycsb-gradual.png) -->
+
+### Reproduction (optional, not required to view results)
+
+From the allowed client, set `URL` to the actual AWS coordinator URL. For the baseline use a stable two-shard topology and stop other load/inference. The scripts create unique tables:
+
+```bash
+bash benchmark/run-ycsb.sh "$URL" smoke w1-r3
+bash benchmark/run-ycsb.sh "$URL" baseline w1-r3
+```
+
+For a dynamic profile, keep the EC2 controller running and forward Prometheus to local port 19090. Set `TABLE` to an existing Workload A table with 1,000 loaded records:
+
+```bash
+python benchmark/run-m5-profile.py --url "$URL" --table "$TABLE" --profile gradual
+# Prepared but not executed in the reported experiment:
+# python benchmark/run-m5-profile.py --url "$URL" --table "$TABLE" --profile spike
+# python benchmark/run-m5-profile.py --url "$URL" --table "$TABLE" --profile sustained
+```
+
+Run profiles sequentially and verify committed topology and health before starting another. Results are saved in `benchmark/results/` (normally ignored by Git). Preserve original output, configurations, controller logs and `telemetry.csv` outside the temporary Academy environment. The result directory names and evidence provenance are recorded in the benchmark report.
+
+## 9. Final requirement coverage and limitations
+
+| Requirement | Observed status |
+| --- | --- |
+| M4 metrics, structured logs and dashboard | Implemented; local and AWS monitoring verified |
+| M4 alerts and follower recovery | Implemented; controlled failure/recovery and latency alert observed |
+| M4 timestamp versioning and LWW | Implemented and locally tested |
+| M4 MCP tool interface | Demonstrated locally with Claude Desktop |
+| M5 health/readiness/build identity | Implemented; seven nodes verified in AWS |
+| M5 latency autoscaling and real traffic on new shard | Complete 2 → 3 → 2 automatic read-load cycle observed in AWS |
+| M5 background rebalancing and ownership distribution | Verified both directions in read-load demo; delayed scale-out in YCSB |
+| M5 advisory Ops Agent | Local Ollama recommendation using AWS telemetry validated |
+| M5 fixed YCSB comparison and gradual profile | Executed; delayed scale-up committed after profile |
+| M5 dedicated YCSB spike and sustained profiles | Not executed; partial benchmark coverage |
+| Optional human-approved agent execution and M4 incident automation | Not implemented |
+
+Key architectural limitations and future work:
+
+- One coordinator and one physical EC2 host are single failure domains. Logical sharding does not add CPU/RAM or protect against host/volume loss. No automatic leader election or multi-AZ consensus is implemented.
+- W=1/R=3 trades read availability during a replica failure for strict quorum semantics. LWW is not linearizability or causality tracking.
+- The final migration fence can interrupt writes; the 69.23-second interval under the larger workload is not suitable for a strict zero-write-downtime objective. Improve replay batching, bound verification under the fence and implement safe abort/retry before production use.
+- Full ownership sampling and retained old copies add overhead; the sampling interval and retention strategy need further validation at scale.
+- Demo authentication and application-level adviser separation are not a complete security boundary. Production would require TLS, real identities/authorisation, isolated execution and backup/restore validation.
+- Autoscaler decisions depend on eligible observations; idle/missing telemetry is not sufficient for scale-in. Further workload tests and matched-instance repeated benchmarks are needed to calibrate policies and assess performance.
+
+## 10. Design decisions and defence evidence
+
+The OpenSpec proposals precede implementation: [M4 proposal](openspec/changes/m4-monitoring-and-handling-failures/proposal.md) and [M5 proposal](openspec/changes/m5-preparing-for-production/proposal.md). Preserve the original decision history in [ADRs](docs/adr/). The final README describes observed implementation and evidence rather than rewriting those proposals retrospectively.
+
+| ADR | Decision |
+| --- | --- |
+| [012](docs/adr/ADR-012-observability-metrics.md) | Metrics and labels |
+| [013](docs/adr/ADR-013-service-level-objectives.md) | SLIs, SLOs and alert thresholds |
+| [014](docs/adr/ADR-014-mcp-agent-boundaries.md) | MCP authorisation and tool boundaries |
+| [015](docs/adr/ADR-015-timestamp-lww.md) | Timestamp versioning and LWW |
+| [016](docs/adr/ADR-016-latency-autoscaling.md) | p99-based scaling policy |
+| [017](docs/adr/ADR-017-shard-rebalancing.md) | Rebalancing and durable cutover |
+| [018](docs/adr/ADR-018-ops-agent-autonomy.md) | Read-only adviser and autonomy limits |
+
+M4/M5 AI design review and the author's accept/refute responses are a separate defence deliverable. The review should address the single failure domain, write-fence cost and limits of LLM output validation. Do not treat a list of suggested topics as an actual AI critique transcript.
+
+<!-- Add links to the completed M4/M5 AI design review transcript(s) here. -->
+
+## 11. Evidence and cleanup
+
+The italic evidence captions and commented image references above are placeholders, not claims that image files are committed. Add your own screenshots to `docs/screenshots/` using the suggested filenames (or paste/upload images directly in GitHub and replace the comments with the resulting Markdown). Keep the captions and remove each comment wrapper after adding its image. Redact keys, tokens, passwords, account identifiers and personal information before committing. Keep raw benchmark evidence alongside the report or in a separately retained submission archive; do not commit `.env`, PEM files or credentials.
+
+Before closing the Academy session, retain the benchmark outputs and logs. Stop the applying controller only after migration commit/recovery, close tunnels when finished, and follow the deployment runbook for explicit resource cleanup. Deleting the application stack deletes its root volume and local data; do not delete a shared network while other stacks depend on it. No destructive cleanup is required merely to update this README.
